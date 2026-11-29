@@ -1,0 +1,807 @@
+name: Build Grassier Grass 0.2.0 (Block Anchored ARMv7)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/grassier-grass.yml'
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_NDK_VERSION: '28.2.13676358'
+  ANDROID_PLATFORM: 'android-29'
+  PRELOADER_COMMIT: '492de78cb0ed2c71074ba12bd41cf60862388e6c'
+
+jobs:
+  build-armv7:
+    name: Build armeabi-v7a Grassier Grass mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build unzip binutils
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-29" \
+            "cmake;3.22.1" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Fetch pinned ARMv7 Preloader SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none https://github.com/mynameisgoodlen/preloader-android-32bit.git preloader
+          git -C preloader checkout --detach "$PRELOADER_COMMIT"
+          test "$(git -C preloader rev-parse HEAD)" = "$PRELOADER_COMMIT"
+          test -s preloader/lib/ARM/libGlossHook.a
+          test -f preloader/CMakeLists.txt
+
+      - name: Generate native mod source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p native-mods/grassier-grass/src
+          cat > native-mods/grassier-grass/CMakeLists.txt <<'GRASSIER_CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(grassier_grass_armv7 LANGUAGES CXX)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Grassier Grass must be built with the Android NDK")
+          endif()
+          if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+              message(FATAL_ERROR "This source targets armeabi-v7a only; got ${CMAKE_ANDROID_ARCH_ABI}")
+          endif()
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          set(PRELOADER_SOURCE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../preloader")
+          if(NOT EXISTS "${PRELOADER_SOURCE_DIR}/CMakeLists.txt")
+              message(FATAL_ERROR "Pinned ARMv7 preloader source not found at ${PRELOADER_SOURCE_DIR}")
+          endif()
+          add_subdirectory("${PRELOADER_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/preloader")
+
+          set(MOD_ID "grassier_grass")
+          set(MOD_NAME "Grassier Grass")
+          set(MOD_AUTHOR "Grassier Grass ARMv7")
+          set(MOD_VERSION "0.2.0-block-anchored-configurable")
+          set(MOD_LIBRARY_NAME "grassier_grass")
+          set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
+
+          add_library(${MOD_LIBRARY_NAME} SHARED src/main.cpp)
+          set_target_properties(${MOD_LIBRARY_NAME} PROPERTIES OUTPUT_NAME "${MOD_LIBRARY_NAME}")
+
+          target_compile_options(${MOD_LIBRARY_NAME} PRIVATE
+              -Wall -Wextra -Wno-unused-parameter
+              -fvisibility=hidden -fvisibility-inlines-hidden
+          )
+          target_link_options(${MOD_LIBRARY_NAME} PRIVATE "-Wl,-z,max-page-size=16384")
+
+          target_include_directories(${MOD_LIBRARY_NAME} PRIVATE
+              "${CMAKE_CURRENT_SOURCE_DIR}/src"
+              "${PRELOADER_SOURCE_DIR}/include"
+          )
+
+          find_library(ANDROID_LOG_LIB log REQUIRED)
+          target_link_libraries(${MOD_LIBRARY_NAME} PRIVATE preloader ${ANDROID_LOG_LIB} ${CMAKE_DL_LIBS})
+
+          if(NOT CMAKE_STRIP)
+              message(FATAL_ERROR "The Android NDK strip tool is missing")
+          endif()
+          add_custom_command(TARGET ${MOD_LIBRARY_NAME} POST_BUILD
+              COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:${MOD_LIBRARY_NAME}>"
+              COMMENT "Stripping ARMv7 Grassier Grass"
+              VERBATIM
+          )
+
+          configure_file("${CMAKE_CURRENT_SOURCE_DIR}/manifest.json.in"
+                         "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" @ONLY)
+
+          set(PACK_ROOT "${CMAKE_CURRENT_BINARY_DIR}/package")
+          set(PACK_MOD_DIR "${PACK_ROOT}/${MOD_ID}")
+          set(PACK_FILE "${CMAKE_CURRENT_BINARY_DIR}/${MOD_ID}-${MOD_VERSION}-armeabi-v7a.levipack")
+          add_custom_target(levi_package
+              COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PACK_ROOT}"
+              COMMAND "${CMAKE_COMMAND}" -E make_directory "${PACK_MOD_DIR}"
+              COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${MOD_LIBRARY_NAME}>" "${PACK_MOD_DIR}/lib${MOD_LIBRARY_NAME}.so"
+              COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" "${PACK_MOD_DIR}/manifest.json"
+              COMMAND "${CMAKE_COMMAND}" -E chdir "${PACK_ROOT}" "${CMAKE_COMMAND}" -E tar "cf" "${PACK_FILE}" --format=zip "${MOD_ID}"
+              DEPENDS ${MOD_LIBRARY_NAME}
+              COMMENT "Packaging Grassier Grass for LeviLauncher ARMv7"
+              VERBATIM
+          )
+          GRASSIER_CMAKE
+          cat > native-mods/grassier-grass/manifest.json.in <<'GRASSIER_MANIFEST'
+          {
+            "type": "preload-native",
+            "name": "@MOD_NAME@",
+            "author": "@MOD_AUTHOR@",
+            "version": "@MOD_VERSION@",
+            "entry": "lib@MOD_LIBRARY_NAME@.so",
+            "minecraft_versions": @MOD_MINECRAFT_VERSIONS@
+          }
+          GRASSIER_MANIFEST
+          cat > native-mods/grassier-grass/src/main.cpp <<'GRASSIER_CPP'
+          #include <pl/Logger.hpp>
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+          
+          #include <link.h>
+          #include <elf.h>
+          #include <sys/types.h>
+          #include <unistd.h>
+          
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstring>
+          #include <filesystem>
+          #include <fstream>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <utility>
+          
+          namespace grassier {
+          namespace {
+          
+          #if defined(__arm__) && !defined(__aarch64__)
+          static_assert(sizeof(void*) == 4, "Grassier Grass is an ARMv7-only build");
+          #endif
+          
+          // Exact target: Minecraft Bedrock 1.26.62.1, ARMv7 EABI5, Build ID
+          // 03222634f9e4c1c061146770baa6872988e0a0fc.
+          constexpr std::uintptr_t kTessellateInWorld = 0x069DC7CC;
+          constexpr std::uintptr_t kTessellatorVertexUv = 0x06B3786C;
+          constexpr std::uintptr_t kTessellatorColor = 0x06B368FC;
+          constexpr std::uintptr_t kTessellatorQuad = 0x06B37C5E;
+          constexpr std::size_t kBlockTypeOffset = 0x68;
+          constexpr std::size_t kBlockTypeDescriptionOffset = 0x08;
+          constexpr std::size_t kTessellatorNextColorOffset = 0x1B0;
+          constexpr std::size_t kTessellatorNextColorSize = 8;
+          constexpr std::size_t kTessellatorVertexCountOffset = 0x298;
+          
+          struct BlockPosRaw {
+              std::int32_t x;
+              std::int32_t y;
+              std::int32_t z;
+          };
+          
+          struct Vec3Raw {
+              float x;
+              float y;
+              float z;
+          };
+          
+          struct UvCandidate {
+              float x;
+              float y;
+              float z;
+              float u;
+              float v;
+          };
+          
+          struct UvRect {
+              float u0{};
+              float u1{};
+              float v0{};
+              float v1{};
+          };
+          
+          struct VertexCapture {
+              BlockPosRaw blockPos{};
+              UvCandidate candidates[32]{};
+              std::uint32_t count{};
+              bool active{};
+          };
+          
+          thread_local VertexCapture g_vertexCapture;
+          std::atomic_bool g_enabled{false};
+          std::uintptr_t g_gameBase{};
+          pl::memory::HookHandle g_blockHook;
+          pl::memory::HookHandle g_vertexHook;
+          
+          using TessellateInWorldFn = bool (*)(
+              void* blockTessellator,
+              void* tessellator,
+              const void* block,
+              const BlockPosRaw* position,
+              bool useCache);
+          using TessellatorVertexUvFn = void (*)(
+              void* tessellator,
+              const Vec3Raw* position,
+              float u,
+              float v);
+          using TessellatorColorFn = void (*)(
+              void* tessellator,
+              float red,
+              float green,
+              float blue,
+              float alpha);
+          using TessellatorQuadFn = void (*)(
+              void* tessellator,
+              std::uint32_t v0,
+              std::uint32_t v1,
+              std::uint32_t v2,
+              std::uint32_t v3);
+          
+          TessellateInWorldFn g_originalTessellateInWorld{};
+          TessellatorVertexUvFn g_originalVertexUv{};
+          TessellatorColorFn g_tessellatorColor{};
+          TessellatorQuadFn g_tessellatorQuad{};
+          
+          
+          // Runtime values are atomics because the mod-menu callback can run on a UI
+          // thread while chunk tessellation reads them on a render worker.
+          std::atomic<std::uint32_t> g_bladesPerBlock{4};
+          std::atomic<float> g_bladeHeight{0.34f};
+          std::atomic<float> g_bladeWidth{0.040f};
+          std::atomic<float> g_tipBend{0.065f};
+          std::filesystem::path g_settingsFile;
+          std::mutex g_settingsMutex;
+          
+          float clampFinite(float value, float minimum, float maximum, float fallback) {
+              if (!std::isfinite(value)) return fallback;
+              return std::clamp(value, minimum, maximum);
+          }
+          
+          void saveSettingsLocked() {
+              if (g_settingsFile.empty()) return;
+              std::error_code error;
+              std::filesystem::create_directories(g_settingsFile.parent_path(), error);
+              if (error) return;
+              std::ofstream output(g_settingsFile, std::ios::trunc);
+              if (!output) return;
+              output << "blades_per_block=" << g_bladesPerBlock.load(std::memory_order_relaxed) << '\n';
+              output << "blade_height=" << g_bladeHeight.load(std::memory_order_relaxed) << '\n';
+              output << "blade_width=" << g_bladeWidth.load(std::memory_order_relaxed) << '\n';
+              output << "tip_bend=" << g_tipBend.load(std::memory_order_relaxed) << '\n';
+          }
+          
+          void applySetting(std::string_view key, std::string_view value) {
+              try {
+                  const std::string parsed(value);
+                  if (key == "blades_per_block") {
+                      const int v = std::stoi(parsed);
+                      g_bladesPerBlock.store(static_cast<std::uint32_t>(std::clamp(v, 2, 6)),
+                                             std::memory_order_relaxed);
+                  } else if (key == "blade_height") {
+                      g_bladeHeight.store(clampFinite(std::stof(parsed), 0.18f, 0.52f, 0.34f),
+                                          std::memory_order_relaxed);
+                  } else if (key == "blade_width") {
+                      g_bladeWidth.store(clampFinite(std::stof(parsed), 0.020f, 0.070f, 0.040f),
+                                         std::memory_order_relaxed);
+                  } else if (key == "tip_bend") {
+                      g_tipBend.store(clampFinite(std::stof(parsed), 0.0f, 0.16f, 0.065f),
+                                      std::memory_order_relaxed);
+                  } else {
+                      return;
+                  }
+              } catch (...) {
+                  return;
+              }
+          }
+          
+          void loadSettings(const std::filesystem::path& configDirectory) {
+              std::lock_guard<std::mutex> lock(g_settingsMutex);
+              g_settingsFile = configDirectory / "grassier-grass.ini";
+              std::ifstream input(g_settingsFile);
+              std::string line;
+              while (std::getline(input, line)) {
+                  const auto separator = line.find('=');
+                  if (separator == std::string::npos) continue;
+                  applySetting(std::string_view(line).substr(0, separator),
+                               std::string_view(line).substr(separator + 1));
+              }
+              g_bladesPerBlock.store(std::clamp(g_bladesPerBlock.load(), 2u, 6u));
+              g_bladeHeight.store(clampFinite(g_bladeHeight.load(), 0.18f, 0.52f, 0.34f));
+              g_bladeWidth.store(clampFinite(g_bladeWidth.load(), 0.020f, 0.070f, 0.040f));
+              g_tipBend.store(clampFinite(g_tipBend.load(), 0.0f, 0.16f, 0.065f));
+              saveSettingsLocked();
+          }
+          
+          void onSettingChanged(std::string_view, std::string_view key, std::string_view value) {
+              std::lock_guard<std::mutex> lock(g_settingsMutex);
+              applySetting(key, value);
+              saveSettingsLocked();
+          }
+          
+          bool registerSettingsMenu(const pl::mod::ModContext& context) {
+              pl::modmenu::ModuleInfo module;
+              module.moduleId = "grassier_grass_settings";
+              module.displayName = "Grassier Grass";
+              module.description = "Customize real 3D blades attached to grass blocks. Changes appear as chunks rebuild.";
+              module.modId = context.id();
+              module.defaultEnabled = true;
+              module.hideInHudEditor = true;
+              module.configs.push_back({"blades_per_block", "Blades per block",
+                  pl::modmenu::ConfigType::SliderInt,
+                  std::to_string(g_bladesPerBlock.load()), "2", "6", ""});
+              module.configs.push_back({"blade_height", "Blade height",
+                  pl::modmenu::ConfigType::SliderFloat,
+                  std::to_string(g_bladeHeight.load()), "0.18", "0.52", ""});
+              module.configs.push_back({"blade_width", "Blade width",
+                  pl::modmenu::ConfigType::SliderFloat,
+                  std::to_string(g_bladeWidth.load()), "0.020", "0.070", ""});
+              module.configs.push_back({"tip_bend", "Tip bend",
+                  pl::modmenu::ConfigType::SliderFloat,
+                  std::to_string(g_tipBend.load()), "0.0", "0.16", ""});
+              module.onConfigChanged = onSettingChanged;
+              return pl::modmenu::registerModule(module);
+          }
+          
+          bool hasExpectedBuildId(const dl_phdr_info* info) {
+              constexpr std::uint8_t expected[20] = {
+                  0x03, 0x22, 0x26, 0x34, 0xF9, 0xE4, 0xC1, 0xC0, 0x61, 0x14,
+                  0x67, 0x70, 0xBA, 0xA6, 0x87, 0x29, 0x88, 0xE0, 0xA0, 0xFC};
+              for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+                  const auto& ph = info->dlpi_phdr[i];
+                  if (ph.p_type != PT_NOTE) continue;
+                  const auto* cursor = reinterpret_cast<const std::uint8_t*>(info->dlpi_addr + ph.p_vaddr);
+                  std::size_t remaining = ph.p_memsz;
+                  while (remaining >= sizeof(Elf32_Nhdr)) {
+                      const auto* note = reinterpret_cast<const Elf32_Nhdr*>(cursor);
+                      cursor += sizeof(Elf32_Nhdr);
+                      remaining -= sizeof(Elf32_Nhdr);
+                      const std::size_t nameSize = (note->n_namesz + 3u) & ~std::size_t(3u);
+                      const std::size_t descSize = (note->n_descsz + 3u) & ~std::size_t(3u);
+                      if (nameSize + descSize > remaining) break;
+                      const auto* name = cursor;
+                      const auto* desc = cursor + nameSize;
+                      if (note->n_type == NT_GNU_BUILD_ID && note->n_namesz >= 3 &&
+                          std::memcmp(name, "GNU", 3) == 0 && note->n_descsz == sizeof(expected) &&
+                          std::memcmp(desc, expected, sizeof(expected)) == 0) {
+                          return true;
+                      }
+                      cursor += nameSize + descSize;
+                      remaining -= nameSize + descSize;
+                  }
+              }
+              return false;
+          }
+          
+          int findMinecraftLibrary(dl_phdr_info* info, std::size_t, void* data) {
+              if (!info || !info->dlpi_name || !data) return 0;
+              const std::string_view name(info->dlpi_name);
+              if (name.find("libminecraftpe.so") == std::string_view::npos) return 0;
+              if (!hasExpectedBuildId(info)) return 0;
+              *static_cast<std::uintptr_t*>(data) = static_cast<std::uintptr_t>(info->dlpi_addr);
+              return 1;
+          }
+          
+          bool resolveGameBase() {
+              std::uintptr_t base = 0;
+              dl_iterate_phdr(findMinecraftLibrary, &base);
+              if (!base) return false;
+          
+              const auto matches = [base](std::uintptr_t offset, const std::uint8_t* bytes, std::size_t size) {
+                  const auto* address = reinterpret_cast<const std::uint8_t*>(base + offset);
+                  return std::memcmp(address, bytes, size) == 0;
+              };
+              constexpr std::uint8_t blockSig[] = {0xF0, 0xB5, 0x03, 0xAF, 0x2D, 0xE9, 0x00, 0x0F};
+              constexpr std::uint8_t vertexSig[] = {0xB0, 0xB5, 0x02, 0xAF};
+              constexpr std::uint8_t colorSig[] = {0x01, 0xEE, 0x10, 0x3A};
+              constexpr std::uint8_t quadSig[] = {0xF0, 0xB5, 0x03, 0xAF};
+              if (!matches(kTessellateInWorld, blockSig, sizeof(blockSig)) ||
+                  !matches(kTessellatorVertexUv, vertexSig, sizeof(vertexSig)) ||
+                  !matches(kTessellatorColor, colorSig, sizeof(colorSig)) ||
+                  !matches(kTessellatorQuad, quadSig, sizeof(quadSig))) return false;
+          
+              g_gameBase = base;
+              return true;
+          }
+          
+          bool isGrassBlock(const void* rawBlock) {
+              if (!rawBlock) return false;
+          
+              // Block::mBlockType follows the component storage. BlockType's first
+              // data member is the description identifier in this ARMv7 layout.
+              const auto blockType = *reinterpret_cast<const std::uintptr_t*>(
+                  static_cast<const std::uint8_t*>(rawBlock) + kBlockTypeOffset);
+              if (!blockType) return false;
+          
+              const auto* description = reinterpret_cast<const std::string*>(
+                  blockType + kBlockTypeDescriptionOffset);
+              return *description == "tile.grass.name" ||
+                     *description == "tile.grass_block.name" ||
+                     *description == "minecraft:grass_block" ||
+                     *description == "minecraft:grass";
+          }
+          
+          bool selectTopFaceUv(const VertexCapture& capture, UvRect& uv,
+                               float& outX, float& outZ, float& outTopY) {
+              if (capture.count < 4) return false;
+          
+              float bestScore = 1.0e9f;
+              bool found = false;
+              for (std::uint32_t start = 0; start + 4 <= capture.count; ++start) {
+                  float minX = capture.candidates[start].x;
+                  float maxX = minX;
+                  float minY = capture.candidates[start].y;
+                  float maxY = minY;
+                  float minZ = capture.candidates[start].z;
+                  float maxZ = minZ;
+                  float minU = capture.candidates[start].u;
+                  float maxU = minU;
+                  float minV = capture.candidates[start].v;
+                  float maxV = minV;
+                  float sumY = 0.0f;
+                  for (std::uint32_t i = 0; i < 4; ++i) {
+                      const auto& p = capture.candidates[start + i];
+                      minX = std::min(minX, p.x);
+                      maxX = std::max(maxX, p.x);
+                      minY = std::min(minY, p.y);
+                      maxY = std::max(maxY, p.y);
+                      minZ = std::min(minZ, p.z);
+                      maxZ = std::max(maxZ, p.z);
+                      minU = std::min(minU, p.u);
+                      maxU = std::max(maxU, p.u);
+                      minV = std::min(minV, p.v);
+                      maxV = std::max(maxV, p.v);
+                      sumY += p.y;
+                  }
+          
+                  const float spanX = maxX - minX;
+                  const float spanZ = maxZ - minZ;
+                  const float score = std::fabs(spanX - 1.0f) + std::fabs(spanZ - 1.0f);
+                  std::uint32_t cornerMask = 0;
+                  bool cornersValid = true;
+                  for (std::uint32_t i = 0; i < 4; ++i) {
+                      const auto& p = capture.candidates[start + i];
+                      const bool left = std::fabs(p.x - minX) < 0.002f;
+                      const bool right = std::fabs(p.x - maxX) < 0.002f;
+                      const bool near = std::fabs(p.z - minZ) < 0.002f;
+                      const bool far = std::fabs(p.z - maxZ) < 0.002f;
+                      if ((!left && !right) || (!near && !far)) {
+                          cornersValid = false;
+                          break;
+                      }
+                      const std::uint32_t corner = (left ? 0u : 1u) + (near ? 0u : 2u);
+                      cornerMask |= (1u << corner);
+                  }
+          
+                  const float faceY = sumY * 0.25f;
+                  const bool validHorizontalFace =
+                      cornersValid && cornerMask == 0x0Fu &&
+                      spanX > 0.95f && spanX < 1.05f &&
+                      spanZ > 0.95f && spanZ < 1.05f &&
+                      maxY - minY < 0.002f && maxU > minU && maxV > minV &&
+                      minU >= 0.0f && maxU <= 1.0f &&
+                      minV >= 0.0f && maxV <= 1.0f;
+                  const bool higherFace = !found || faceY > outTopY + 0.001f;
+                  const bool sameHeightBetter =
+                      found && std::fabs(faceY - outTopY) <= 0.001f &&
+                      score < bestScore;
+                  if (validHorizontalFace && (higherFace || sameHeightBetter)) {
+                      bestScore = score;
+                      uv.u0 = minU;
+                      uv.u1 = maxU;
+                      uv.v0 = minV;
+                      uv.v1 = maxV;
+                      outX = (minX + maxX) * 0.5f;
+                      outZ = (minZ + maxZ) * 0.5f;
+                      outTopY = faceY;
+                      found = true;
+                  }
+              }
+              return found;
+          }
+          
+          std::uint32_t positionHash(const BlockPosRaw& p, std::uint32_t blade) {
+              std::uint32_t x = static_cast<std::uint32_t>(p.x);
+              std::uint32_t y = static_cast<std::uint32_t>(p.y);
+              std::uint32_t z = static_cast<std::uint32_t>(p.z);
+              std::uint32_t h = x * 0x8DA6B343u ^ y * 0xD8163841u ^ z * 0xCB1AB31Fu;
+              h ^= blade * 0x9E3779B9u;
+              h ^= h >> 16;
+              h *= 0x7FEB352Du;
+              h ^= h >> 15;
+              h *= 0x846CA68Bu;
+              h ^= h >> 16;
+              return h;
+          }
+          
+          void setVertex(void* tessellator, const Vec3Raw& p, float u, float v,
+                         float brightness) {
+              g_tessellatorColor(tessellator, 0.72f * brightness, 0.96f * brightness,
+                                 0.54f * brightness, 1.0f);
+              g_originalVertexUv(tessellator, &p, u, v);
+          }
+          
+          void emitLeafPlane(void* tessellator, float centerX, float centerZ,
+                             float baseY, float widthAxisX, float widthAxisZ,
+                             float leanX, float leanZ, float height, float width,
+                             const UvRect& uv, float brightness) {
+              const float halfWidth = width * 0.5f;
+              const float tipHalfWidth = halfWidth * 0.12f;
+              const float leftBaseX = centerX - widthAxisX * halfWidth;
+              const float leftBaseZ = centerZ - widthAxisZ * halfWidth;
+              const float rightBaseX = centerX + widthAxisX * halfWidth;
+              const float rightBaseZ = centerZ + widthAxisZ * halfWidth;
+              const float leftTipX = centerX + leanX - widthAxisX * tipHalfWidth;
+              const float leftTipZ = centerZ + leanZ - widthAxisZ * tipHalfWidth;
+              const float rightTipX = centerX + leanX + widthAxisX * tipHalfWidth;
+              const float rightTipZ = centerZ + leanZ + widthAxisZ * tipHalfWidth;
+          
+              const Vec3Raw vertices[4] = {
+                  {leftBaseX, baseY + 0.003f, leftBaseZ},
+                  {rightBaseX, baseY + 0.003f, rightBaseZ},
+                  {rightTipX, baseY + height, rightTipZ},
+                  {leftTipX, baseY + height, leftTipZ},
+              };
+              auto* countPtr = reinterpret_cast<std::uint32_t*>(
+                  static_cast<std::uint8_t*>(tessellator) + kTessellatorVertexCountOffset);
+              const std::uint32_t baseIndex = *countPtr;
+              const float u[4] = {uv.u0, uv.u1, uv.u1, uv.u0};
+              const float v[4] = {uv.v1, uv.v1, uv.v0, uv.v0};
+              for (std::uint32_t i = 0; i < 4; ++i) {
+                  setVertex(tessellator, vertices[i], u[i], v[i],
+                            brightness * (i < 2 ? 0.84f : 1.0f));
+              }
+              g_tessellatorQuad(tessellator, baseIndex + 0, baseIndex + 1,
+                                baseIndex + 2, baseIndex + 3);
+              g_tessellatorQuad(tessellator, baseIndex + 3, baseIndex + 2,
+                                baseIndex + 1, baseIndex + 0);
+          }
+          
+          void addBlade(void* tessellator, float centerX, float centerZ, float baseY,
+                        const UvRect& uv, float bladeHeight, float bladeWidth,
+                        float leanX, float leanZ, std::uint32_t orientation,
+                        float brightness) {
+              static constexpr float directions[8][2] = {
+                  {1.0f, 0.0f}, {0.70710678f, 0.70710678f},
+                  {0.0f, 1.0f}, {-0.70710678f, 0.70710678f},
+                  {-1.0f, 0.0f}, {-0.70710678f, -0.70710678f},
+                  {0.0f, -1.0f}, {0.70710678f, -0.70710678f},
+              };
+              const auto& axis = directions[orientation & 7u];
+              emitLeafPlane(tessellator, centerX, centerZ, baseY,
+                            axis[0], axis[1], leanX, leanZ,
+                            bladeHeight, bladeWidth, uv, brightness);
+              emitLeafPlane(tessellator, centerX, centerZ, baseY,
+                            -axis[1], axis[0], leanX, leanZ,
+                            bladeHeight, bladeWidth * 0.92f, uv, brightness * 0.96f);
+          }
+          
+          void addGrassTuft(void* tessellator, const BlockPosRaw& blockPos,
+                            float centerX, float centerZ, float topY, const UvRect& uv) {
+              auto* tessBytes = static_cast<std::uint8_t*>(tessellator);
+              std::array<std::uint8_t, kTessellatorNextColorSize> savedNextColor{};
+              std::memcpy(savedNextColor.data(),
+                          tessBytes + kTessellatorNextColorOffset,
+                          savedNextColor.size());
+          
+              const std::uint32_t bladeCount = std::clamp(
+                  g_bladesPerBlock.load(std::memory_order_relaxed), 2u, 6u);
+              const float configuredHeight = g_bladeHeight.load(std::memory_order_relaxed);
+              const float configuredWidth = g_bladeWidth.load(std::memory_order_relaxed);
+              const float configuredBend = g_tipBend.load(std::memory_order_relaxed);
+          
+              // Block coordinates seed placement; the actual roots use the exact top-face
+              // coordinates captured from this block's own tessellation. No player or
+              // camera position enters these vertices, so the grass cannot follow the view.
+              for (std::uint32_t i = 0; i < bladeCount; ++i) {
+                  const std::uint32_t h = positionHash(blockPos, i);
+                  const float rx = static_cast<float>((h >> 2) & 0xFFu) / 255.0f - 0.5f;
+                  const float rz = static_cast<float>((h >> 10) & 0xFFu) / 255.0f - 0.5f;
+                  const float heightVariation = 0.84f +
+                      static_cast<float>((h >> 18) & 0xFFu) / 255.0f * 0.32f;
+                  const float widthVariation = 0.82f +
+                      static_cast<float>((h >> 25) & 0x7Fu) / 127.0f * 0.34f;
+                  const float bendX = (static_cast<float>((h >> 7) & 0xFFu) / 127.5f - 1.0f)
+                                      * configuredBend;
+                  const float bendZ = (static_cast<float>((h >> 15) & 0xFFu) / 127.5f - 1.0f)
+                                      * configuredBend;
+                  const float brightness = 0.92f +
+                      static_cast<float>((h >> 23) & 0x1Fu) / 31.0f * 0.12f;
+                  addBlade(tessellator,
+                           centerX + rx * 0.34f,
+                           centerZ + rz * 0.34f,
+                           topY, uv,
+                           configuredHeight * heightVariation,
+                           configuredWidth * widthVariation,
+                           bendX, bendZ,
+                           (h >> 27u) & 7u,
+                           brightness);
+              }
+          
+              // Preserve the complete pending optional color object in Tessellator.
+              std::memcpy(tessBytes + kTessellatorNextColorOffset,
+                          savedNextColor.data(), savedNextColor.size());
+          }
+          
+          void vertexUvDetour(void* tessellator, const Vec3Raw* position, float u, float v) {
+              auto original = g_originalVertexUv;
+              if (!original) return;
+          
+              auto& capture = g_vertexCapture;
+              if (capture.active && position && capture.count < 32) {
+                  const float expectedWorldTop = static_cast<float>(capture.blockPos.y) + 1.0f;
+                  const bool atWorldTop = std::fabs(position->y - expectedWorldTop) < 0.002f;
+                  const bool atLocalTop = std::fabs(position->y - 1.0f) < 0.002f;
+                  if (atWorldTop || atLocalTop) {
+                      capture.candidates[capture.count++] = {position->x, position->y, position->z, u, v};
+                  }
+              }
+              original(tessellator, position, u, v);
+          }
+          
+          bool tessellateInWorldDetour(void* blockTessellator, void* tessellator,
+                                       const void* block, const BlockPosRaw* position,
+                                       bool useCache) {
+              auto original = g_originalTessellateInWorld;
+              if (!original) return false;
+          
+              if (!g_enabled.load(std::memory_order_relaxed) || !position || !isGrassBlock(block)) {
+                  return original(blockTessellator, tessellator, block, position, useCache);
+              }
+          
+              VertexCapture previous = g_vertexCapture;
+              g_vertexCapture = {};
+              g_vertexCapture.blockPos = *position;
+              g_vertexCapture.active = true;
+          
+              const bool rendered = original(blockTessellator, tessellator, block, position, useCache);
+              g_vertexCapture.active = false;
+          
+              if (rendered) {
+                  UvRect uv{};
+                  float centerX = 0.0f;
+                  float centerZ = 0.0f;
+                  float topY = 0.0f;
+                  if (selectTopFaceUv(g_vertexCapture, uv, centerX, centerZ, topY)) {
+                      // Append grass in the exact coordinate frame of the original
+                      // top-face vertices. Re-applying BlockPos here would shift some
+                      // chunk-local meshes away from their owning block.
+                      addGrassTuft(tessellator, *position, centerX, centerZ, topY, uv);
+                  }
+              }
+          
+              g_vertexCapture = previous;
+              return rendered;
+          }
+          
+          class GrassierGrassMod final {
+          public:
+              static GrassierGrassMod& instance() {
+                  static GrassierGrassMod mod;
+                  return mod;
+              }
+          
+              bool load(pl::mod::ModContext& context) {
+                  mLogger = &context.logger();
+                  loadSettings(context.configDir());
+                  mMenuRegistered = registerSettingsMenu(context);
+                  mLogger->info("Grassier Grass loaded: block-anchored 3D blades; settings menu {}",
+                                mMenuRegistered ? "registered" : "not available");
+                  return true;
+              }
+          
+              bool enable() {
+                  if (g_blockHook.installed() && g_vertexHook.installed()) return true;
+                  if (!resolveGameBase()) {
+                      logError("libminecraftpe.so or the expected ARMv7 function prologue was not found");
+                      return false;
+                  }
+          
+                  g_tessellatorColor = reinterpret_cast<TessellatorColorFn>(g_gameBase + kTessellatorColor + 1u);
+                  g_tessellatorQuad = reinterpret_cast<TessellatorQuadFn>(g_gameBase + kTessellatorQuad + 1u);
+                  if (!g_tessellatorColor || !g_tessellatorQuad) {
+                      logError("Required tessellator entry points were not resolved");
+                      return false;
+                  }
+          
+                  g_vertexHook = pl::memory::HookHandle(
+                      reinterpret_cast<pl::memory::FuncPtr>(g_gameBase + kTessellatorVertexUv + 1u),
+                      reinterpret_cast<pl::memory::FuncPtr>(&vertexUvDetour),
+                      reinterpret_cast<pl::memory::FuncPtr*>(&g_originalVertexUv));
+                  if (!g_vertexHook.installed()) {
+                      logError("Tessellator vertex hook failed");
+                      return false;
+                  }
+          
+                  g_blockHook = pl::memory::HookHandle(
+                      reinterpret_cast<pl::memory::FuncPtr>(g_gameBase + kTessellateInWorld + 1u),
+                      reinterpret_cast<pl::memory::FuncPtr>(&tessellateInWorldDetour),
+                      reinterpret_cast<pl::memory::FuncPtr*>(&g_originalTessellateInWorld));
+                  if (!g_blockHook.installed()) {
+                      g_vertexHook.reset();
+                      g_originalVertexUv = nullptr;
+                      logError("BlockTessellator::tessellateInWorld hook failed");
+                      return false;
+                  }
+          
+                  g_enabled.store(true, std::memory_order_release);
+                  if (mLogger) mLogger->info("Grassier Grass hooks installed (ARMv7)");
+                  return true;
+              }
+          
+              bool disable() {
+                  g_enabled.store(false, std::memory_order_release);
+                  g_blockHook.reset();
+                  g_vertexHook.reset();
+                  g_originalTessellateInWorld = nullptr;
+                  g_originalVertexUv = nullptr;
+                  if (mLogger) mLogger->info("Grassier Grass hooks removed");
+                  return true;
+              }
+          
+              bool unload() {
+                  disable();
+                  if (mMenuRegistered) {
+                      pl::modmenu::unregisterModule("grassier_grass_settings");
+                      mMenuRegistered = false;
+                  }
+                  return true;
+              }
+          
+          private:
+              pl::log::Logger* mLogger{};
+              bool mMenuRegistered{};
+          
+              void logError(const char* message) {
+                  if (mLogger) mLogger->error("Grassier Grass: {}", message);
+              }
+          };
+          
+          } // namespace
+          } // namespace grassier
+          
+          PL_REGISTER_MOD(grassier::GrassierGrassMod, grassier::GrassierGrassMod::instance());
+          GRASSIER_CPP
+          echo "Generated native source for target Minecraft Bedrock 1.26.62.1 / ARMv7"
+
+      - name: Configure ARMv7 mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native-mods/grassier-grass -B build/grassier-grass-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile and package
+        run: cmake --build build/grassier-grass-armv7 --target levi_package --parallel 2
+
+      - name: Verify ARMv7 package
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="$(find build/grassier-grass-armv7 -name 'libgrassier_grass.so' -type f -print -quit)"
+          test -n "$SO"
+          readelf -h "$SO" | tee /tmp/grassier-elf.txt
+          grep -q 'Class:.*ELF32' /tmp/grassier-elf.txt
+          grep -q 'Machine:.*ARM' /tmp/grassier-elf.txt
+          PACK="$(find build/grassier-grass-armv7 -maxdepth 1 -name '*.levipack' -type f -print -quit)"
+          test -s "$PACK"
+          unzip -t "$PACK"
+          unzip -Z1 "$PACK" | grep -qx 'grassier_grass/manifest.json'
+          unzip -Z1 "$PACK" | grep -qx 'grassier_grass/libgrassier_grass.so'
+
+      - name: Upload ARMv7 mod package
+        uses: actions/upload-artifact@v4
+        with:
+          name: grassier-grass-armv7
+          path: build/grassier-grass-armv7/*.levipack
+          if-no-files-found: error
+          retention-days: 30
