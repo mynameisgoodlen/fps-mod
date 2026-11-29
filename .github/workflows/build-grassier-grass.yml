@@ -59,7 +59,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "0.1.2")
+          set(MOD_VERSION "0.2.0-blades")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
 
@@ -92,6 +92,7 @@ jobs:
               src/main.cpp
               src/GrassierGrass.cpp
               src/shader/ShaderPatcher.cpp
+              src/blade/BladeRenderer.cpp
           )
 
           target_include_directories(${MOD_LIBRARY_NAME} PRIVATE
@@ -258,6 +259,7 @@ jobs:
           cat > 'src/GrassierGrass.cpp' <<'GG_END_OF_FILE'
           #include "GrassierGrass.h"
 
+          #include "blade/BladeRenderer.h"
           #include "gl/GlTypes.h"
           #include "shader/ShaderPatcher.h"
 
@@ -272,6 +274,7 @@ jobs:
           #include <cstring>
           #include <dlfcn.h>
           #include <fstream>
+          #include <functional>
           #include <memory>
           #include <mutex>
           #include <string>
@@ -323,6 +326,11 @@ jobs:
               std::atomic<uint32_t> shellDraws{0};    // extra shell draws issued (this frame)
               std::atomic<uint32_t> lastTerrainDraws{0};
               std::atomic<uint32_t> lastShellDraws{0};
+              std::atomic<uint32_t> bladeDraws{0};     // blade draws issued (this frame)
+              std::atomic<uint32_t> bladeQuads{0};
+              std::atomic<uint32_t> lastBladeDraws{0};
+              std::atomic<uint32_t> lastBladeQuads{0};
+              std::atomic<uint32_t> bladeRefused{0};   // blade draws skipped because the vertex layout was unusable (total)
           } gStats;
 
           // ---------------------------------------------------------------------------
@@ -346,6 +354,14 @@ jobs:
               bool sentActive = false;     // last "grass active" state uploaded (render thread only)
               uint32_t camFrame = kNoFrame;
               float cam[4] = {0, 0, 0, 0};
+              // Blade mode: uniform / attribute locations in the game's program (resolved on first use).
+              bool bladeResolved = false;
+              bool bladeUsable = false;
+              GLint locProj = -1, locViewMat = -1, locSub = -1, locFogCtl = -1, locMesh = -1, locFogAlpha = -1, locFogColor = -1, locLight = -1;
+              GLint aPos = -1, aColor = -1, aLight = -1;
+              GLint lightUnit = 1;
+              uint32_t bladeFrame = kNoFrame;
+              float proj[16] = {}, viewMat[16] = {}, sub[4] = {}, fogCtl[4] = {}, mesh[4] = {}, fogAlpha[4] = {}, fogColor[4] = {};
           };
 
           std::mutex gMutex; // guards gShaders, gProgramShaders, gProgs, gBlocked
@@ -363,6 +379,7 @@ jobs:
           std::atomic<uint32_t> gFrame{0};
           std::atomic<float> gTime{0.0f};
           std::atomic<bool> gDrawReady{false}; // every call the draw path needs was resolved
+          std::atomic<bool> gShellMode{false}; // old layered-shell look (grassier.cfg: mode=shells); the default is real blades
 
           // Diagnostics output (all under <data dir>/shader-dump)
           std::mutex gIoMutex;
@@ -843,7 +860,7 @@ jobs:
           // Tell a grass program whether the mod is on (gg_params.y > 0). Until this runs the patched shaders behave
           // exactly like the game's own, so a failure anywhere upstream leaves vanilla visuals.
           void syncActive(ProgRec &rec) {
-              const bool want = gSettings.enabled.load(std::memory_order_relaxed);
+              const bool want = gSettings.enabled.load(std::memory_order_relaxed) && gShellMode.load(std::memory_order_relaxed);
               if (rec.sentActive == want) return;
               rec.sentActive = want;
               gUniform4f(rec.locParams, gTime.load(std::memory_order_relaxed), want ? 1.0f : 0.0f, 0.0f,
@@ -888,6 +905,292 @@ jobs:
               gStats.shellDraws.fetch_add(1, std::memory_order_relaxed);
           }
 
+
+          // ---------------------------------------------------------------------------
+          // Real blade geometry (the default look). See blade/BladeRenderer.h for how it works.
+          // ---------------------------------------------------------------------------
+          blade::BladeRenderer gBlade;
+          blade::GlApi gBladeApi;
+          enum class BladeState { Unknown, Ready, Failed };
+          BladeState gBladeState = BladeState::Unknown; // render thread only
+
+          using GetAttribLocationFn = GLint (*)(GLuint, const GLchar *);
+          using GetVertexAttribivFn = void (*)(GLuint, GLenum, GLint *);
+          using GetVertexAttribPointervFn = void (*)(GLuint, GLenum, void **);
+          using GetUniformivFn = void (*)(GLuint, GLint, GLint *);
+          using MapBufferRangeFn = void *(*)(GLenum, intptr_t, intptr_t, GLbitfield);
+          using UnmapBufferFn = GLboolean (*)(GLenum);
+          GetAttribLocationFn gGetAttribLocation = nullptr;
+          GetVertexAttribivFn gGetVertexAttribiv = nullptr;
+          GetVertexAttribPointervFn gGetVertexAttribPointerv = nullptr;
+          GetUniformivFn gGetUniformiv = nullptr;
+          MapBufferRangeFn gMapBufferRange = nullptr;
+          UnmapBufferFn gUnmapBuffer = nullptr;
+
+          void buildBladeApi(const std::function<void *(const char *)> &resolve) {
+              auto plain = [&](auto &field, const char *name) { field = reinterpret_cast<std::remove_reference_t<decltype(field)>>(resolve(name)); };
+              // These seven are hooked: go through the originals so our own shader/program never shows up in the hook logic.
+              auto viaOrig = [&](auto &field, void *orig, const char *name) {
+                  field = reinterpret_cast<std::remove_reference_t<decltype(field)>>(orig ? orig : resolve(name));
+              };
+              viaOrig(gBladeApi.createShader, gOrigCreateShader, "glCreateShader");
+              viaOrig(gBladeApi.shaderSource, gOrigShaderSource, "glShaderSource");
+              viaOrig(gBladeApi.deleteShader, gOrigDeleteShader, "glDeleteShader");
+              viaOrig(gBladeApi.attachShader, gOrigAttachShader, "glAttachShader");
+              viaOrig(gBladeApi.linkProgram, gOrigLinkProgram, "glLinkProgram");
+              viaOrig(gBladeApi.useProgram, gOrigUseProgram, "glUseProgram");
+              viaOrig(gBladeApi.deleteProgram, gOrigDeleteProgram, "glDeleteProgram");
+              plain(gBladeApi.compileShader, "glCompileShader");
+              plain(gBladeApi.getShaderiv, "glGetShaderiv");
+              plain(gBladeApi.getShaderInfoLog, "glGetShaderInfoLog");
+              plain(gBladeApi.createProgram, "glCreateProgram");
+              plain(gBladeApi.getProgramiv, "glGetProgramiv");
+              plain(gBladeApi.getProgramInfoLog, "glGetProgramInfoLog");
+              plain(gBladeApi.getUniformLocation, "glGetUniformLocation");
+              plain(gBladeApi.uniform1i, "glUniform1i");
+              plain(gBladeApi.uniform4fv, "glUniform4fv");
+              plain(gBladeApi.uniformMatrix4fv, "glUniformMatrix4fv");
+              plain(gBladeApi.genVertexArrays, "glGenVertexArrays");
+              plain(gBladeApi.bindVertexArray, "glBindVertexArray");
+              plain(gBladeApi.bindBuffer, "glBindBuffer");
+              plain(gBladeApi.vertexAttribPointer, "glVertexAttribPointer");
+              plain(gBladeApi.enableVertexAttribArray, "glEnableVertexAttribArray");
+              plain(gBladeApi.vertexAttribDivisor, "glVertexAttribDivisor");
+              plain(gBladeApi.drawArraysInstanced, "glDrawArraysInstanced");
+              plain(gBladeApi.getIntegerv, "glGetIntegerv");
+              plain(gBladeApi.isEnabled, "glIsEnabled");
+              plain(gBladeApi.enable, "glEnable");
+              plain(gBladeApi.disable, "glDisable");
+              plain(gBladeApi.getError, "glGetError");
+              plain(gGetAttribLocation, "glGetAttribLocation");
+              plain(gGetVertexAttribiv, "glGetVertexAttribiv");
+              plain(gGetVertexAttribPointerv, "glGetVertexAttribPointerv");
+              plain(gGetUniformiv, "glGetUniformiv");
+              plain(gMapBufferRange, "glMapBufferRange");
+              plain(gUnmapBuffer, "glUnmapBuffer");
+              diag(std::string("blade GL entry points: ") + (gBladeApi.complete() ? "all resolved" : "INCOMPLETE") +
+                   ((gGetAttribLocation && gGetVertexAttribiv && gGetVertexAttribPointerv && gGetUniformiv) ? "" : " (attribute query functions missing)"));
+          }
+
+          bool ensureBlade() {
+              if (gBladeState == BladeState::Ready) return true;
+              if (gBladeState == BladeState::Failed) return false;
+              std::string err;
+              if (!gBladeApi.complete() || !gGetAttribLocation || !gGetVertexAttribiv || !gGetVertexAttribPointerv || !gGetUniformiv) {
+                  err = "GL entry points missing";
+              } else if (gBlade.init(gBladeApi, err)) {
+                  gBladeState = BladeState::Ready;
+                  diag("blade renderer ready (shaders compiled and linked)");
+                  return true;
+              }
+              gBladeState = BladeState::Failed;
+              diag("blade renderer FAILED: " + err);
+              return false;
+          }
+
+          void drainGlErrors() {
+              if (!gBladeApi.getError) return;
+              for (int i = 0; i < 16 && gBladeApi.getError() != 0; ++i) {
+              }
+          }
+
+          void resolveBladeLocations(ProgRec &r) {
+              r.bladeResolved = true;
+              auto loc = [&](const char *n) { return gGetUniformLocation(r.id, n); };
+              r.locProj = loc("u_proj");
+              r.locViewMat = loc("u_view");
+              r.locSub = loc("SubPixelOffset");
+              r.locFogCtl = loc("FogAndDistanceControl");
+              r.locMesh = loc("MeshContext");
+              r.locFogAlpha = loc("RenderChunkFogAlpha");
+              r.locFogColor = loc("FogColor");
+              r.locLight = loc("s_LightMapTexture");
+              r.aPos = gGetAttribLocation(r.id, "a_position");
+              r.aColor = gGetAttribLocation(r.id, "a_color0");
+              r.aLight = gGetAttribLocation(r.id, "a_texcoord1");
+              if (r.locLight >= 0) gGetUniformiv(r.id, r.locLight, &r.lightUnit);
+              r.bladeUsable = r.locProj >= 0 && r.locViewMat >= 0 && r.locFogCtl >= 0 && r.locFogColor >= 0 && r.locLight >= 0 && r.aPos >= 0 &&
+                              r.aColor >= 0 && r.aLight >= 0;
+              char buf[300];
+              std::snprintf(buf, sizeof(buf),
+                            "blade locations for program %u: u_proj=%d u_view=%d SubPixelOffset=%d FogAndDistanceControl=%d MeshContext=%d "
+                            "RenderChunkFogAlpha=%d FogColor=%d s_LightMapTexture=%d (unit %d) | attribs pos=%d color=%d light=%d | usable=%s",
+                            r.id, r.locProj, r.locViewMat, r.locSub, r.locFogCtl, r.locMesh, r.locFogAlpha, r.locFogColor, r.locLight, r.lightUnit, r.aPos,
+                            r.aColor, r.aLight, r.bladeUsable ? "yes" : "NO");
+              diag(buf);
+          }
+
+          int typeBytes(GLenum t) {
+              switch (t) {
+              case 0x1400: case 0x1401: return 1;               // BYTE, UNSIGNED_BYTE
+              case 0x1402: case 0x1403: case 0x140B: return 2;  // SHORT, UNSIGNED_SHORT, HALF_FLOAT
+              case 0x1404: case 0x1405: case 0x1406: return 4;  // INT, UNSIGNED_INT, FLOAT
+              default: return 0;
+              }
+          }
+
+          // Read how the game configured one vertex attribute (works for glVertexAttribPointer and for the separate
+          // attribute-format / vertex-buffer binding API alike).
+          bool queryAttrib(GLint location, blade::SourceAttrib &out) {
+              if (location < 0) return false;
+              const GLuint idx = static_cast<GLuint>(location);
+              GLint enabled = 0, size = 0, stride = 0, type = 0, norm = 0, buffer = 0, integer = 0, rel = 0;
+              gGetVertexAttribiv(idx, 0x8622, &enabled);
+              gGetVertexAttribiv(idx, 0x8623, &size);
+              gGetVertexAttribiv(idx, 0x8624, &stride);
+              gGetVertexAttribiv(idx, 0x8625, &type);
+              gGetVertexAttribiv(idx, 0x886A, &norm);
+              gGetVertexAttribiv(idx, 0x889F, &buffer);
+              gGetVertexAttribiv(idx, 0x88FD, &integer);
+              void *ptr = nullptr;
+              gGetVertexAttribPointerv(idx, 0x8645, &ptr);
+              drainGlErrors();
+              gGetVertexAttribiv(idx, 0x82D5, &rel); // VERTEX_ATTRIB_RELATIVE_OFFSET (GLES 3.1); harmless error otherwise
+              drainGlErrors();
+              if (!enabled || integer || buffer == 0 || size <= 0) return false;
+              const int tb = typeBytes(static_cast<GLenum>(type));
+              if (tb == 0) return false;
+              if (stride == 0) stride = size * tb;
+              out.size = size;
+              out.type = static_cast<GLenum>(type);
+              out.normalized = norm != 0;
+              out.stride = stride;
+              out.buffer = static_cast<GLuint>(buffer);
+              out.offset = reinterpret_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(rel);
+              return true;
+          }
+
+          // One-off diagnostics: the first few bytes of the game's vertex data, so the layout can be checked from the log.
+          void dumpVertexSample(const blade::SourceAttrib &pos, uint32_t quadStart, uint32_t quadCount) {
+              if (!gMapBufferRange || !gUnmapBuffer) return;
+              GLint prev = 0;
+              gBladeApi.getIntegerv(0x8894, &prev);
+              const uint32_t verts = std::min<uint32_t>(quadCount * 4u, 8u);
+              const uintptr_t first = pos.offset + static_cast<uintptr_t>(quadStart) * 4u * static_cast<uintptr_t>(pos.stride);
+              gBladeApi.bindBuffer(0x8892, pos.buffer);
+              const unsigned char *bytes = static_cast<const unsigned char *>(
+                  gMapBufferRange(0x8892, static_cast<intptr_t>(first), static_cast<intptr_t>(verts) * pos.stride, 0x0001 /*MAP_READ_BIT*/));
+              if (!bytes) {
+                  diag("vertex sample: glMapBufferRange(READ) failed");
+              } else {
+                  for (uint32_t v = 0; v < verts; ++v) {
+                      const unsigned char *b = bytes + static_cast<size_t>(v) * pos.stride;
+                      std::string line = "vertex sample v" + std::to_string(v) + ":";
+                      char tmp[16];
+                      for (int i = 0; i < pos.stride && i < 40; ++i) {
+                          std::snprintf(tmp, sizeof(tmp), " %02x", b[i]);
+                          line += tmp;
+                      }
+                      if (pos.type == 0x1406 && pos.stride >= 12) {
+                          float f[3];
+                          std::memcpy(f, b, sizeof(f));
+                          std::snprintf(tmp, sizeof(tmp), "%s", "");
+                          char fb[96];
+                          std::snprintf(fb, sizeof(fb), "  | as floats xyz = %.3f %.3f %.3f", f[0], f[1], f[2]);
+                          line += fb;
+                      }
+                      diag(line);
+                  }
+                  gUnmapBuffer(0x8892);
+              }
+              gBladeApi.bindBuffer(0x8892, static_cast<GLuint>(prev));
+              drainGlErrors();
+          }
+
+          constexpr float kBladeRange = 28.0f;
+
+          void bladePass(ProgRec &rec, GLenum mode, GLsizei count, GLenum type, const void *indices) {
+              if (mode != kTriangles || count < 6 || count % 6 != 0) return;
+              if (type != 0x1403 && type != 0x1405) return;
+              const uint32_t quads = static_cast<uint32_t>(count) / 6u;
+              if (quads > 16384u) return;
+              gStats.terrainDraws.fetch_add(1, std::memory_order_relaxed);
+
+              const uint32_t frame = gFrame.load(std::memory_order_relaxed);
+              if (rec.camFrame != frame) {
+                  gGetUniformfv(rec.id, rec.locView, rec.cam);
+                  rec.camFrame = frame;
+              }
+              float model[16];
+              gGetUniformfv(rec.id, rec.locModel, model);
+              const float dx = model[12] + kHalfChunk - rec.cam[0];
+              const float dy = model[13] + kHalfChunk - rec.cam[1];
+              const float dz = model[14] + kHalfChunk - rec.cam[2];
+              const float d2 = dx * dx + dy * dy + dz * dz;
+              if (!(d2 < kBladeRange * kBladeRange)) return;
+
+              if (!rec.bladeResolved) resolveBladeLocations(rec);
+              if (!rec.bladeUsable) return;
+
+              if (rec.bladeFrame != frame) {
+                  rec.bladeFrame = frame;
+                  gGetUniformfv(rec.id, rec.locProj, rec.proj);
+                  gGetUniformfv(rec.id, rec.locViewMat, rec.viewMat);
+                  gGetUniformfv(rec.id, rec.locFogCtl, rec.fogCtl);
+                  gGetUniformfv(rec.id, rec.locFogColor, rec.fogColor);
+                  if (rec.locSub >= 0) gGetUniformfv(rec.id, rec.locSub, rec.sub);
+                  if (rec.locMesh >= 0) gGetUniformfv(rec.id, rec.locMesh, rec.mesh);
+                  if (rec.locFogAlpha >= 0) gGetUniformfv(rec.id, rec.locFogAlpha, rec.fogAlpha);
+              }
+
+              blade::DrawInput in;
+              if (!queryAttrib(rec.aPos, in.pos) || !queryAttrib(rec.aColor, in.color) || !queryAttrib(rec.aLight, in.light)) {
+                  const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
+                  if (n < 5) diag("blade draw skipped: a vertex attribute is not enabled / not buffer backed / integer typed");
+                  return;
+              }
+              const uint32_t bytesPerIndex = type == 0x1403 ? 2u : 4u;
+              in.quadStart = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(indices) / bytesPerIndex / 6u);
+              in.quadCount = quads;
+              in.model = model;
+              in.view = rec.viewMat;
+              in.proj = rec.proj;
+              in.subPixel = rec.sub;
+              in.fogCtl = rec.fogCtl;
+              in.meshCtx = rec.mesh;
+              in.viewPosTime = rec.cam;
+              in.fogAlpha = rec.fogAlpha;
+              in.fogColor = rec.fogColor;
+              in.lightmapUnit = rec.lightUnit;
+              in.time = gTime.load(std::memory_order_relaxed);
+              in.gridPerAxis = d2 < 10.0f * 10.0f ? 4 : (d2 < 18.0f * 18.0f ? 3 : 2);
+              in.heightScale = std::clamp(gSettings.height.load(std::memory_order_relaxed), 0.2f, 1.4f) / 0.70f;
+              in.frameId = frame;
+
+              static uint32_t logged = 0;
+              if (logged < 6) {
+                  ++logged;
+                  char buf[560];
+                  std::snprintf(buf, sizeof(buf),
+                                "blade draw #%u: quads=%u quadStart=%u indexType=0x%x grid=%d | pos size=%d type=0x%x norm=%d stride=%d buf=%u off=%lu | "
+                                "color size=%d type=0x%x norm=%d buf=%u off=%lu | light size=%d type=0x%x norm=%d buf=%u off=%lu | chunk origin %.1f %.1f %.1f | lightUnit=%d",
+                                logged, quads, in.quadStart, static_cast<unsigned>(type), in.gridPerAxis, in.pos.size, static_cast<unsigned>(in.pos.type),
+                                in.pos.normalized ? 1 : 0, in.pos.stride, in.pos.buffer, static_cast<unsigned long>(in.pos.offset), in.color.size,
+                                static_cast<unsigned>(in.color.type), in.color.normalized ? 1 : 0, in.color.buffer, static_cast<unsigned long>(in.color.offset),
+                                in.light.size, static_cast<unsigned>(in.light.type), in.light.normalized ? 1 : 0, in.light.buffer,
+                                static_cast<unsigned long>(in.light.offset), model[12], model[13], model[14], rec.lightUnit);
+                  diag(buf);
+                  if (logged <= 3) dumpVertexSample(in.pos, in.quadStart, quads);
+              }
+              if (gBlade.draw(in)) {
+                  gStats.bladeDraws.fetch_add(1, std::memory_order_relaxed);
+                  gStats.bladeQuads.fetch_add(quads, std::memory_order_relaxed);
+              } else {
+                  gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
+              }
+          }
+
+          // What to do after the game's own terrain draw: blades (default) or the old layered shells.
+          void terrainExtra(ProgRec &rec, GLenum mode, GLsizei count, GLenum type, const void *indices) {
+              if (!gSettings.enabled.load(std::memory_order_relaxed)) return;
+              if (gShellMode.load(std::memory_order_relaxed)) {
+                  shellPass(rec, mode, count, type, indices);
+                  return;
+              }
+              if (!ensureBlade()) return;
+              bladePass(rec, mode, count, type, indices);
+          }
+
           void drawElementsDetour(GLenum mode, GLsizei count, GLenum type, const void *indices) {
               NestGuard nestGuard;
               const auto orig = fn<DrawElementsFn>(selectOrig(gEglDrawElements, gOrigDrawElements));
@@ -900,7 +1203,7 @@ jobs:
 
               syncActive(*rec); // must happen before the ordinary draw so it is lit the same way
               if (orig) orig(mode, count, type, indices);
-              shellPass(*rec, mode, count, type, indices);
+              terrainExtra(*rec, mode, count, type, indices);
           }
 
           // Count-only detours: they tell us which draw functions the game really uses.
@@ -938,7 +1241,7 @@ jobs:
               }
               syncActive(*rec);
               o(mode, count, type, indices, instances);
-              shellPass(*rec, mode, count, type, indices);
+              terrainExtra(*rec, mode, count, type, indices);
           }
           void drawRangeElementsDetour(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
               if (gCalls[kCallDrawRange].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawRangeElements call seen");
@@ -1070,7 +1373,9 @@ jobs:
                              "#\n"
                              "# Maximum blade height in blocks (0.2 - 1.4).\n"
                              "height=0.70\n"
-                             "# Grass layers for the nearest chunks (2 - 14). Lower = faster on weak GPUs.\n"
+                             "# blades = real 3D grass blades (default). shells = old layered look (slow, only for testing).\n"
+                             "mode=blades\n"
+                             "# Layers used by mode=shells only (2 - 14).\n"
                              "shells=8\n"
                              "# Write shader-dump/ diagnostics (shader-index.txt, fallbacks.txt).\n"
                              "dump=true\n";
@@ -1093,6 +1398,8 @@ jobs:
                   } else if (key == "shells") {
                       const long n = std::strtol(value.c_str(), nullptr, 10);
                       if (n > 0) gSettings.shells.store(static_cast<int>(std::clamp(n, 2L, 14L)), std::memory_order_relaxed);
+                  } else if (key == "mode") {
+                      gShellMode.store(value == "shells", std::memory_order_relaxed);
                   } else if (key == "dump") {
                       gSettings.dump.store(parseBool(value), std::memory_order_relaxed);
                   }
@@ -1271,6 +1578,7 @@ jobs:
                   hookExtra(mGles2Library, "libGLESv2.so", f.name, f.detour, f.orig);
               }
               logGraphicsLibraries("at enable");
+              buildBladeApi(resolveGl);
 
               // Patching without the full set (compile checks, program tracking, draw hook) would risk a broken frame,
               // so it is all-or-nothing. Without the hooks the game simply renders as normal.
@@ -1337,17 +1645,17 @@ jobs:
               {
                   static thread_local Clock::time_point lastStats{};
                   if (lastStats.time_since_epoch().count() == 0) lastStats = now;
-                  if (now - lastStats >= std::chrono::seconds(5)) {
+                  if (now - lastStats >= std::chrono::seconds(10)) {
                       lastStats = now;
                       char buf[700];
+                      const char *bladeState = gBladeState == BladeState::Ready ? "ready" : (gBladeState == BladeState::Failed ? "FAILED" : "not started");
                       std::snprintf(buf, sizeof(buf),
-                                    "stats: frames=%u eglLookups=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElements=%u glDrawArrays=%u glDrawElementsInstanced=%u glDrawRangeElements=%u glDrawArraysInstanced=%u | "
-                                    "shaders=%u terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u binaries=%u | lastFrame: terrainDraws=%u grassDraws=%u",
-                                    frame, gCalls[kCallEglLookup].load(), gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(),
-                                    gCalls[kCallUse].load(), gCalls[kCallDraw].load(), gCalls[kCallDrawArrays].load(), gCalls[kCallDrawInstanced].load(),
-                                    gCalls[kCallDrawRange].load(), gCalls[kCallDrawArraysInstanced].load(), gStats.shadersAll.load(), gStats.vsOk.load(), gStats.fsOk.load(),
-                                    gStats.programsPatched.load(), gStats.compileFallback.load() + gStats.linkFallback.load(), gStats.binaries.load(),
-                                    gStats.lastTerrainDraws.load(), gStats.lastShellDraws.load());
+                                    "stats: frames=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElementsInstanced=%u | "
+                                    "terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u | mode=%s blades=%s lastFrame: terrainDraws=%u bladeDraws=%u bladeQuads=%u | bladeRefusedTotal=%u",
+                                    frame, gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(), gCalls[kCallUse].load(), gCalls[kCallDrawInstanced].load(),
+                                    gStats.vsOk.load(), gStats.fsOk.load(), gStats.programsPatched.load(),
+                                    gStats.compileFallback.load() + gStats.linkFallback.load(), gShellMode.load() ? "shells" : "blades", bladeState,
+                                    gStats.lastTerrainDraws.load(), gStats.lastBladeDraws.load(), gStats.lastBladeQuads.load(), gStats.bladeRefused.load());
                       diag(buf);
                       static bool listed = false;
                       if (!listed && frame > 400) {
@@ -1358,6 +1666,8 @@ jobs:
               }
               gStats.lastTerrainDraws.store(gStats.terrainDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
               gStats.lastShellDraws.store(gStats.shellDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+              gStats.lastBladeDraws.store(gStats.bladeDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
+              gStats.lastBladeQuads.store(gStats.bladeQuads.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
 
               if (!mModuleRegistered.load(std::memory_order_acquire)) return;
               if (lastOverlay.time_since_epoch().count() != 0 && now - lastOverlay < std::chrono::milliseconds(500)) return;
@@ -1382,6 +1692,10 @@ jobs:
                   std::snprintf(l2, sizeof(l2), "GL hooks not installed - grass is off, game renders as normal");
               } else if (!gSettings.enabled.load(std::memory_order_relaxed)) {
                   std::snprintf(l2, sizeof(l2), "mod is switched off");
+              } else if (programs > 0 && gStats.lastBladeDraws.load(std::memory_order_relaxed) > 0) {
+                  std::snprintf(l2, sizeof(l2), "blades ON | %u blade draws this frame (%u terrain draws)", gStats.lastBladeDraws.load(std::memory_order_relaxed), terrain);
+              } else if (programs > 0 && gBladeState == BladeState::Failed) {
+                  std::snprintf(l2, sizeof(l2), "blade renderer failed to start - see grassier-log.txt");
               } else if (programs > 0 && shells > 0) {
                   std::snprintf(l2, sizeof(l2), "grass ON | %u grass draws this frame (%u terrain draws)", shells, terrain);
               } else if (programs > 0) {
@@ -2047,6 +2361,441 @@ jobs:
           }
 
           } // namespace gg
+          GG_END_OF_FILE
+          mkdir -p "src/blade"
+          cat > 'src/blade/BladeRenderer.h' <<'GG_END_OF_FILE'
+          #pragma once
+
+          // Real 3D grass blades, generated entirely on the GPU from the game's own chunk vertex buffer.
+          //
+          // How it works: Minecraft's terrain mesh stores every block face as a quad of four consecutive vertices. For one
+          // terrain draw call we bind the SAME vertex buffer a second time with a different attribute layout: one "instance"
+          // is one quad, and the four corners of that quad arrive as four separate vertex attributes. The vertex shader
+          // checks whether the quad is a flat, one-block, grass-green top face. If it is, it emits a few tiny blade triangles
+          // standing on that face (random position/height/lean per blade, hashed from the world position so every blade is
+          // anchored to its block and never moves). Every other quad collapses to nothing. No CPU copy of the mesh and no
+          // extra geometry upload is needed.
+
+          #include "../gl/GlTypes.h"
+
+          #include <cstdint>
+          #include <string>
+
+          namespace gg::blade {
+
+          using namespace gg::gl;
+
+          // All GL entry points the renderer needs. The caller resolves them so that they bypass any hooks.
+          struct GlApi {
+              GLuint (*createShader)(GLenum) = nullptr;
+              void (*shaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *) = nullptr;
+              void (*compileShader)(GLuint) = nullptr;
+              void (*getShaderiv)(GLuint, GLenum, GLint *) = nullptr;
+              void (*getShaderInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *) = nullptr;
+              void (*deleteShader)(GLuint) = nullptr;
+              GLuint (*createProgram)() = nullptr;
+              void (*attachShader)(GLuint, GLuint) = nullptr;
+              void (*linkProgram)(GLuint) = nullptr;
+              void (*getProgramiv)(GLuint, GLenum, GLint *) = nullptr;
+              void (*getProgramInfoLog)(GLuint, GLsizei, GLsizei *, GLchar *) = nullptr;
+              void (*deleteProgram)(GLuint) = nullptr;
+              void (*useProgram)(GLuint) = nullptr;
+              GLint (*getUniformLocation)(GLuint, const GLchar *) = nullptr;
+              void (*uniform1i)(GLint, GLint) = nullptr;
+              void (*uniform4fv)(GLint, GLsizei, const GLfloat *) = nullptr;
+              void (*uniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *) = nullptr;
+              void (*genVertexArrays)(GLsizei, GLuint *) = nullptr;
+              void (*bindVertexArray)(GLuint) = nullptr;
+              void (*bindBuffer)(GLenum, GLuint) = nullptr;
+              void (*vertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *) = nullptr;
+              void (*enableVertexAttribArray)(GLuint) = nullptr;
+              void (*vertexAttribDivisor)(GLuint, GLuint) = nullptr;
+              void (*drawArraysInstanced)(GLenum, GLint, GLsizei, GLsizei) = nullptr;
+              void (*getIntegerv)(GLenum, GLint *) = nullptr;
+              GLboolean (*isEnabled)(GLenum) = nullptr;
+              void (*enable)(GLenum) = nullptr;
+              void (*disable)(GLenum) = nullptr;
+              GLenum (*getError)() = nullptr;
+
+              bool complete() const;
+          };
+
+          // One vertex attribute of the game's terrain vertex buffer, as the game itself configured it.
+          struct SourceAttrib {
+              GLint size = 0;
+              GLenum type = 0;
+              bool normalized = false;
+              GLsizei stride = 0;      // bytes between vertices (must be > 0)
+              GLuint buffer = 0;       // vertex buffer object
+              uintptr_t offset = 0;    // byte offset of vertex 0 of the draw call's buffer range
+          };
+
+          struct DrawInput {
+              SourceAttrib pos, color, light; // a_position, a_color0, a_texcoord1
+              uint32_t quadStart = 0;         // first quad of the draw call (index byte offset / 12)
+              uint32_t quadCount = 0;
+              const float *model = nullptr;   // u_model[0], 16 floats
+              const float *view = nullptr;    // u_view
+              const float *proj = nullptr;    // u_proj
+              const float *subPixel = nullptr;    // vec4 SubPixelOffset
+              const float *fogCtl = nullptr;      // vec4 FogAndDistanceControl
+              const float *meshCtx = nullptr;     // vec4 MeshContext
+              const float *viewPosTime = nullptr; // vec4 ViewPositionAndTime
+              const float *fogAlpha = nullptr;    // vec4 RenderChunkFogAlpha
+              const float *fogColor = nullptr;    // vec4 FogColor
+              int lightmapUnit = 1;               // texture unit the game bound the light map to
+              float time = 0.0f;                  // seconds, for wind
+              int gridPerAxis = 3;                // blades per block = gridPerAxis^2
+              float heightScale = 1.0f;
+              uint32_t frameId = 0;               // lets the renderer skip re-uploading per-frame uniforms
+          };
+
+          class BladeRenderer {
+          public:
+              // Compile and link the blade program. Needs a current GL context. On failure `error` holds the driver log.
+              bool init(const GlApi &api, std::string &error);
+              bool ready() const { return mProgram != 0; }
+              // Draw blades for one terrain draw call. Saves and restores every piece of GL state it touches.
+              // Returns false (and draws nothing) when the vertex layout is unusable.
+              bool draw(const DrawInput &in);
+              void shutdown();
+
+              static const char *vertexSource();
+              static const char *fragmentSource();
+
+          private:
+              GlApi mApi;
+              GLuint mProgram = 0;
+              GLuint mVao = 0;
+              GLint mU[16] = {};
+              uint32_t mFrameUploaded = 0xFFFFFFFFu;
+              bool mFrameValid = false;
+          };
+
+          } // namespace gg::blade
+          GG_END_OF_FILE
+          mkdir -p "src/blade"
+          cat > 'src/blade/BladeRenderer.cpp' <<'GG_END_OF_FILE'
+          #include "BladeRenderer.h"
+
+          #include <cstddef>
+
+          namespace gg::blade {
+
+          namespace {
+
+          constexpr GLenum kArrayBuffer = 0x8892;
+          constexpr GLenum kArrayBufferBinding = 0x8894;
+          constexpr GLenum kVertexArrayBinding = 0x85B5;
+          constexpr GLenum kCurrentProgram = 0x8B8D;
+          constexpr GLenum kCullFace = 0x0B44;
+          constexpr GLenum kNoError = 0;
+
+          enum Uniform { uModel, uView, uProj, uSubPixel, uFogCtl, uMeshCtx, uViewPosTime, uFogAlpha, uFogColor, uBlade, uLightmap, uCount };
+          const char *const kUniformNames[uCount] = {"u_model",   "u_view",     "u_proj",     "u_subPixel", "u_fogCtl", "u_meshCtx",
+                                                     "u_viewPosTime", "u_fogAlpha", "u_fogColor", "u_blade",    "s_LightMapTexture"};
+
+          const char *const kVsSrc = R"GLSL(#version 310 es
+          precision highp float;
+          precision highp int;
+
+          // One instance = one quad of the game's terrain mesh; its four corners arrive as four attributes.
+          layout(location = 0) in vec3 a_p0;
+          layout(location = 1) in vec3 a_p1;
+          layout(location = 2) in vec3 a_p2;
+          layout(location = 3) in vec3 a_p3;
+          layout(location = 4) in vec4 a_col;
+          layout(location = 5) in vec2 a_light;
+
+          uniform mat4 u_model;
+          uniform mat4 u_view;
+          uniform mat4 u_proj;
+          uniform vec4 u_subPixel;
+          uniform vec4 u_fogCtl;
+          uniform vec4 u_meshCtx;
+          uniform vec4 u_viewPosTime;
+          uniform vec4 u_fogAlpha;
+          uniform vec4 u_fogColor;
+          uniform vec4 u_blade; // x = time, y = blades per axis, z = height scale
+
+          out vec3 v_color;
+          out float v_t;
+          out vec2 v_lightUV;
+          out vec4 v_fog;
+
+          uint pcg(uint v) {
+              uint s = v * 747796405u + 2891336453u;
+              uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+              return (w >> 22u) ^ w;
+          }
+          float rnd(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
+          float vnoise(vec2 p) {
+              vec2 i = floor(p);
+              vec2 f = fract(p);
+              f = f * f * (3.0 - 2.0 * f);
+              uint kx = uint(int(i.x));
+              uint kz = uint(int(i.y));
+              float a = rnd(pcg(kx + pcg(kz)));
+              float b = rnd(pcg(kx + 1u + pcg(kz)));
+              float c = rnd(pcg(kx + pcg(kz + 1u)));
+              float d = rnd(pcg(kx + 1u + pcg(kz + 1u)));
+              return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+          }
+          void kill() {
+              gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+              v_color = vec3(0.0);
+              v_t = 0.0;
+              v_lightUV = vec2(0.0);
+              v_fog = vec4(0.0);
+          }
+
+          void main() {
+              int g = int(u_blade.y + 0.5);
+              int b = gl_VertexID / 3;
+              int vi = gl_VertexID - b * 3;
+              if (b >= g * g) { kill(); return; }
+
+              // Only flat, square, one-block, grass-tinted faces carry blades (= tops of grass blocks).
+              vec3 mn = min(min(a_p0, a_p1), min(a_p2, a_p3));
+              vec3 mx = max(max(a_p0, a_p1), max(a_p2, a_p3));
+              vec2 ext = mx.xz - mn.xz;
+              float s = ext.x; // local units per block (a full block face is s x s)
+              if (!(s > 0.02)) { kill(); return; }
+              float y = a_p0.y;
+              float tol = 0.004 * s;
+              if (abs(a_p1.y - y) > tol || abs(a_p2.y - y) > tol || abs(a_p3.y - y) > tol) { kill(); return; }
+              if (abs(ext.y - s) > 0.03 * s) { kill(); return; }
+              vec3 c = a_col.rgb;
+              if (!(c.g > c.b * 1.12 && c.g > c.r * 0.80 && c.g > 0.12)) { kill(); return; }
+
+              // Everything below is hashed from the block's world position: blades stay put forever.
+              vec3 mnW = (u_model * vec4(mn, 1.0)).xyz;
+              uint h0 = pcg(uint(int(floor(mnW.x + 0.5))) + pcg(uint(int(floor(mnW.z + 0.5))) + 1013904223u) +
+                            uint(int(floor(mnW.y + 0.5))) * 374761393u);
+              uint hb = pcg(h0 + uint(b) * 2654435761u + 1u);
+              float r1 = rnd(hb);
+              float r2 = rnd(pcg(hb + 1u));
+              float r3 = rnd(pcg(hb + 2u));
+              float r4 = rnd(pcg(hb + 3u));
+              float r5 = rnd(pcg(hb + 4u));
+              float r6 = rnd(pcg(hb + 5u));
+
+              float fg = float(g);
+              vec2 cell = vec2(float(b - (b / g) * g), float(b / g));
+              vec2 jit = vec2(0.12 + 0.76 * r1, 0.12 + 0.76 * r2);
+              vec2 inBlock = (cell + jit) / fg;            // 0..1 inside the block
+              vec2 base2 = mn.xz + inBlock * s;
+              vec2 wxz = mnW.xz + inBlock;
+
+              float clump = 0.72 + 0.56 * vnoise(wxz * 0.45 + 31.0);
+              float hB = (0.30 + 0.42 * r3) * clump * u_blade.z;      // blade height in blocks
+              float wB = (0.085 + 0.045 * r4) * pow(4.0 / fg, 0.6);   // blade width at the base in blocks
+              float ang = r5 * 6.2831853;
+              vec2 side = vec2(cos(ang), sin(ang));
+              float leanAng = ang + (r1 > 0.5 ? 1.5708 : -1.5708) + (r6 - 0.5) * 1.6;
+              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.10 + 0.20 * r6) * hB);
+
+              float t = u_blade.x;
+              float ph = t * 1.7 + dot(wxz, vec2(0.45, 0.30));
+              float gust = 0.55 + 0.45 * sin(t * 0.45 + dot(wxz, vec2(0.06, 0.045)));
+              vec2 wind = vec2(0.86, 0.51) * (0.65 * sin(ph) + 0.35 * sin(ph * 2.3 + wxz.x * 1.1)) * gust;
+              vec2 tip = lean + wind * (0.20 * hB);
+
+              vec3 P;
+              float tf = 0.0;
+              if (vi == 0) {
+                  P = vec3(base2.x - side.x * wB * 0.5 * s, y - 0.03 * s, base2.y - side.y * wB * 0.5 * s);
+              } else if (vi == 1) {
+                  P = vec3(base2.x + side.x * wB * 0.5 * s, y - 0.03 * s, base2.y + side.y * wB * 0.5 * s);
+              } else {
+                  P = vec3(base2.x + tip.x * s, y + hB * s, base2.y + tip.y * s);
+                  tf = 1.0;
+              }
+
+              vec4 wp = u_model * vec4(P, 1.0);
+              mat4 pm = u_proj;
+              pm[2].x += u_subPixel.x;
+              pm[2].y -= u_subPixel.y;
+              gl_Position = pm * (u_view * vec4(wp.xyz, 1.0));
+
+              vec4 fc = mix(u_fogCtl, vec4(0.9900000095367431640625, 1.0, 100000.0, 100000.0), bvec4(u_meshCtx.x > 0.5));
+              float dist = length(u_viewPosTime.xyz - wp.xyz);
+              v_fog = vec4(u_fogColor.xyz, clamp((((dist / fc.z) + u_fogAlpha.x) - fc.x) / (fc.y - fc.x), 0.0, 1.0));
+
+              uvec2 lu = uvec2(round(a_light * 65535.0));
+              v_lightUV = vec2(uvec2(lu.y >> 4u, lu.y) & uvec2(15u)) * 0.066666670143604278564453125;
+
+              float variation = 0.84 + 0.32 * r2;
+              v_color = c * 0.80 * variation;
+              v_t = tf;
+          }
+          )GLSL";
+
+          const char *const kFsSrc = R"GLSL(#version 310 es
+          precision highp float;
+          in vec3 v_color;
+          in float v_t;
+          in vec2 v_lightUV;
+          in vec4 v_fog;
+          uniform sampler2D s_LightMapTexture;
+          out vec4 o_color;
+          void main() {
+              vec3 lm = texture(s_LightMapTexture, v_lightUV).rgb;
+              float shade = mix(0.46, 1.20, v_t);
+              vec3 tipTint = mix(vec3(1.0), vec3(1.08, 1.05, 0.80), v_t);
+              vec3 col = v_color * lm * shade * tipTint;
+              o_color = vec4(mix(col, v_fog.rgb, v_fog.a), 1.0);
+          }
+          )GLSL";
+
+          } // namespace
+
+          bool GlApi::complete() const {
+              return createShader && shaderSource && compileShader && getShaderiv && getShaderInfoLog && deleteShader && createProgram &&
+                     attachShader && linkProgram && getProgramiv && getProgramInfoLog && deleteProgram && useProgram && getUniformLocation &&
+                     uniform1i && uniform4fv && uniformMatrix4fv && genVertexArrays && bindVertexArray && bindBuffer && vertexAttribPointer &&
+                     enableVertexAttribArray && vertexAttribDivisor && drawArraysInstanced && getIntegerv && isEnabled && enable && disable &&
+                     getError;
+          }
+
+          const char *BladeRenderer::vertexSource() { return kVsSrc; }
+          const char *BladeRenderer::fragmentSource() { return kFsSrc; }
+
+          bool BladeRenderer::init(const GlApi &api, std::string &error) {
+              mApi = api;
+              if (!mApi.complete()) {
+                  error = "missing GL entry points";
+                  return false;
+              }
+              auto compile = [&](GLenum type, const char *src, GLuint &out) -> bool {
+                  const GLuint sh = mApi.createShader(type);
+                  if (!sh) {
+                      error = "glCreateShader failed";
+                      return false;
+                  }
+                  mApi.shaderSource(sh, 1, &src, nullptr);
+                  mApi.compileShader(sh);
+                  GLint ok = 0;
+                  mApi.getShaderiv(sh, kCompileStatus, &ok);
+                  if (!ok) {
+                      char log[1024] = {0};
+                      mApi.getShaderInfoLog(sh, sizeof(log) - 1, nullptr, log);
+                      error = std::string(type == kVertexShader ? "blade vertex shader: " : "blade fragment shader: ") + log;
+                      mApi.deleteShader(sh);
+                      return false;
+                  }
+                  out = sh;
+                  return true;
+              };
+              GLuint vs = 0, fs = 0;
+              if (!compile(kVertexShader, kVsSrc, vs)) return false;
+              if (!compile(kFragmentShader, kFsSrc, fs)) {
+                  mApi.deleteShader(vs);
+                  return false;
+              }
+              const GLuint prog = mApi.createProgram();
+              mApi.attachShader(prog, vs);
+              mApi.attachShader(prog, fs);
+              mApi.linkProgram(prog);
+              mApi.deleteShader(vs);
+              mApi.deleteShader(fs);
+              GLint linked = 0;
+              mApi.getProgramiv(prog, kLinkStatus, &linked);
+              if (!linked) {
+                  char log[1024] = {0};
+                  mApi.getProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+                  error = std::string("blade program link: ") + log;
+                  mApi.deleteProgram(prog);
+                  return false;
+              }
+              for (int i = 0; i < uCount; ++i) mU[i] = mApi.getUniformLocation(prog, kUniformNames[i]);
+              if (mU[uModel] < 0 || mU[uView] < 0 || mU[uProj] < 0 || mU[uBlade] < 0) {
+                  error = "blade program: uniforms optimised away";
+                  mApi.deleteProgram(prog);
+                  return false;
+              }
+              mApi.genVertexArrays(1, &mVao);
+              if (!mVao) {
+                  error = "glGenVertexArrays failed";
+                  mApi.deleteProgram(prog);
+                  return false;
+              }
+              mProgram = prog;
+              mFrameUploaded = 0xFFFFFFFFu;
+              while (mApi.getError() != kNoError) {
+              }
+              return true;
+          }
+
+          void BladeRenderer::shutdown() {
+              mProgram = 0;
+              mVao = 0;
+          }
+
+          bool BladeRenderer::draw(const DrawInput &in) {
+              if (!mProgram || in.quadCount == 0) return false;
+              if (!in.model || !in.view || !in.proj || !in.subPixel || !in.fogCtl || !in.meshCtx || !in.viewPosTime || !in.fogAlpha || !in.fogColor) return false;
+              const SourceAttrib *attrs[3] = {&in.pos, &in.color, &in.light};
+              for (const SourceAttrib *a : attrs)
+                  if (a->stride <= 0 || a->buffer == 0 || a->size <= 0) return false;
+              const int g = in.gridPerAxis < 1 ? 1 : (in.gridPerAxis > 6 ? 6 : in.gridPerAxis);
+
+              GLint prevVao = 0, prevProgram = 0, prevArray = 0;
+              mApi.getIntegerv(kVertexArrayBinding, &prevVao);
+              mApi.getIntegerv(kCurrentProgram, &prevProgram);
+              mApi.getIntegerv(kArrayBufferBinding, &prevArray);
+              const bool cull = mApi.isEnabled(kCullFace) != 0;
+
+              mApi.useProgram(mProgram);
+              if (in.frameId != mFrameUploaded) {
+                  mFrameUploaded = in.frameId;
+                  mApi.uniformMatrix4fv(mU[uView], 1, 0, in.view);
+                  mApi.uniformMatrix4fv(mU[uProj], 1, 0, in.proj);
+                  mApi.uniform4fv(mU[uSubPixel], 1, in.subPixel);
+                  mApi.uniform4fv(mU[uFogCtl], 1, in.fogCtl);
+                  mApi.uniform4fv(mU[uMeshCtx], 1, in.meshCtx);
+                  mApi.uniform4fv(mU[uViewPosTime], 1, in.viewPosTime);
+                  mApi.uniform4fv(mU[uFogAlpha], 1, in.fogAlpha);
+                  mApi.uniform4fv(mU[uFogColor], 1, in.fogColor);
+                  if (mU[uLightmap] >= 0) mApi.uniform1i(mU[uLightmap], in.lightmapUnit);
+              }
+              mApi.uniformMatrix4fv(mU[uModel], 1, 0, in.model);
+              const float bladeParams[4] = {in.time, static_cast<float>(g), in.heightScale, 0.0f};
+              mApi.uniform4fv(mU[uBlade], 1, bladeParams);
+
+              mApi.bindVertexArray(mVao);
+              const uint32_t firstVertex = in.quadStart * 4u;
+              for (GLuint corner = 0; corner < 4; ++corner) {
+                  mApi.bindBuffer(kArrayBuffer, in.pos.buffer);
+                  mApi.vertexAttribPointer(corner, in.pos.size > 3 ? 3 : in.pos.size, in.pos.type, in.pos.normalized ? 1 : 0, in.pos.stride * 4,
+                                           reinterpret_cast<const void *>(in.pos.offset + static_cast<uintptr_t>(firstVertex + corner) * in.pos.stride));
+                  mApi.enableVertexAttribArray(corner);
+                  mApi.vertexAttribDivisor(corner, 1);
+              }
+              mApi.bindBuffer(kArrayBuffer, in.color.buffer);
+              mApi.vertexAttribPointer(4, in.color.size > 4 ? 4 : in.color.size, in.color.type, in.color.normalized ? 1 : 0, in.color.stride * 4,
+                                       reinterpret_cast<const void *>(in.color.offset + static_cast<uintptr_t>(firstVertex) * in.color.stride));
+              mApi.enableVertexAttribArray(4);
+              mApi.vertexAttribDivisor(4, 1);
+              mApi.bindBuffer(kArrayBuffer, in.light.buffer);
+              mApi.vertexAttribPointer(5, in.light.size > 2 ? 2 : in.light.size, in.light.type, in.light.normalized ? 1 : 0, in.light.stride * 4,
+                                       reinterpret_cast<const void *>(in.light.offset + static_cast<uintptr_t>(firstVertex) * in.light.stride));
+              mApi.enableVertexAttribArray(5);
+              mApi.vertexAttribDivisor(5, 1);
+
+              if (cull) mApi.disable(kCullFace);
+              mApi.drawArraysInstanced(kTriangles, 0, 3 * g * g, static_cast<GLsizei>(in.quadCount));
+              if (cull) mApi.enable(kCullFace);
+
+              mApi.bindVertexArray(static_cast<GLuint>(prevVao));
+              mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(prevArray));
+              mApi.useProgram(static_cast<GLuint>(prevProgram));
+              while (mApi.getError() != kNoError) {
+              }
+              return true;
+          }
+
+          } // namespace gg::blade
           GG_END_OF_FILE
           mkdir -p "tests"
           cat > 'tests/ShaderPatcherTest.cpp' <<'GG_END_OF_FILE'
