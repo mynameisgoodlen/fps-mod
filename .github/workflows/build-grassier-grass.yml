@@ -198,6 +198,8 @@ jobs:
 
           #include <atomic>
           #include <filesystem>
+          #include <memory>
+          #include <vector>
 
           #include <pl/Mod.hpp>
           #include <pl/memory/Hook.hpp>
@@ -229,6 +231,7 @@ jobs:
               ll::mod::NativeMod &mSelf;
               void *mEglLibrary{};
               void *mGlesLibrary{};
+              void *mGles2Library{};
 
               pl::memory::HookHandle mSwapBuffersHook;
               pl::memory::HookHandle mEglGetProcAddressHook;
@@ -241,6 +244,8 @@ jobs:
               pl::memory::HookHandle mDeleteProgramHook;
               pl::memory::HookHandle mDrawElementsHook;
               pl::memory::HookHandle mProgramBinaryHook; // count-only diagnostic
+              std::vector<pl::memory::HookHandle> mExtraHooks;   // same entry points in other GL libraries + draw-call counters
+              std::vector<std::unique_ptr<void *>> mExtraDummies;
 
               std::atomic<bool> mModuleRegistered{false};
               bool mShaderHooksReady{false};
@@ -404,7 +409,8 @@ jobs:
               return (viaEgl && tNested <= 1) ? viaEgl : viaHook;
           }
 
-          enum CallSlot { kCallShaderSource, kCallLink, kCallUse, kCallDraw, kCallSwap, kCallEglLookup, kCallSlots };
+          enum CallSlot { kCallShaderSource, kCallLink, kCallUse, kCallDraw, kCallSwap, kCallEglLookup, kCallDrawArrays, kCallDrawInstanced,
+                          kCallDrawRange, kCallDrawArraysInstanced, kCallSlots };
           std::atomic<uint32_t> gCalls[kCallSlots];
 
           // GL calls we make ourselves (never hooked)
@@ -565,7 +571,8 @@ jobs:
               NestGuard nestGuard;
               const auto orig = fn<EglGetProcAddressFn>(gOrigEglGetProcAddress);
               void *real = orig ? orig(name) : nullptr;
-              gCalls[kCallEglLookup].fetch_add(1, std::memory_order_relaxed);
+              const uint32_t lookupNo = gCalls[kCallEglLookup].fetch_add(1, std::memory_order_relaxed);
+              if (name && lookupNo < 260) diag(std::string("eglGetProcAddress lookup: ") + name + (real ? "" : "  (null)"));
               if (!name || !real) return real;
 
               struct Entry {
@@ -887,6 +894,52 @@ jobs:
               gStats.shellDraws.fetch_add(1, std::memory_order_relaxed);
           }
 
+          // Count-only detours: they tell us which draw functions the game really uses.
+          using DrawArraysFn = void (*)(GLenum, GLint, GLsizei);
+          using DrawRangeElementsFn = void (*)(GLenum, GLuint, GLuint, GLsizei, GLenum, const void *);
+          using DrawArraysInstancedFn = void (*)(GLenum, GLint, GLsizei, GLsizei);
+          void *gOrigDrawArrays = nullptr;
+          void *gOrigDrawElementsInstanced = nullptr;
+          void *gOrigDrawRangeElements = nullptr;
+          void *gOrigDrawArraysInstanced = nullptr;
+
+          void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
+              if (gCalls[kCallDrawArrays].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawArrays call seen");
+              if (auto o = fn<DrawArraysFn>(gOrigDrawArrays)) o(mode, first, count);
+          }
+          void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances) {
+              if (gCalls[kCallDrawInstanced].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawElementsInstanced call seen");
+              if (auto o = fn<DrawElementsInstancedFn>(gOrigDrawElementsInstanced)) o(mode, count, type, indices, instances);
+          }
+          void drawRangeElementsDetour(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices) {
+              if (gCalls[kCallDrawRange].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawRangeElements call seen");
+              if (auto o = fn<DrawRangeElementsFn>(gOrigDrawRangeElements)) o(mode, start, end, count, type, indices);
+          }
+          void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances) {
+              if (gCalls[kCallDrawArraysInstanced].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawArraysInstanced call seen");
+              if (auto o = fn<DrawArraysInstancedFn>(gOrigDrawArraysInstanced)) o(mode, first, count, instances);
+          }
+
+          // Which graphics libraries does this process really have loaded?
+          void logGraphicsLibraries(const char *when) {
+              std::ifstream maps("/proc/self/maps");
+              std::string line;
+              std::unordered_set<std::string> seen;
+              diag(std::string("loaded graphics libraries (") + when + "):");
+              while (std::getline(maps, line)) {
+                  const size_t slash = line.find('/');
+                  if (slash == std::string::npos) continue;
+                  const std::string path = line.substr(slash);
+                  std::string lower = path;
+                  for (char &c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                  if (lower.find("gles") == std::string::npos && lower.find("egl") == std::string::npos && lower.find("vulkan") == std::string::npos &&
+                      lower.find("minecraftpe") == std::string::npos && lower.find("mali") == std::string::npos && lower.find("pvr") == std::string::npos &&
+                      lower.find("powervr") == std::string::npos && lower.find("adreno") == std::string::npos && lower.find("angle") == std::string::npos)
+                      continue;
+                  if (seen.insert(path).second) diag("  " + path);
+              }
+          }
+
           void onModuleToggle(std::string_view, bool enabled) {
               gSettings.enabled.store(enabled, std::memory_order_relaxed);
           }
@@ -1098,6 +1151,7 @@ jobs:
               gGetUniformfv = reinterpret_cast<GetUniformfvFn>(resolveGl("glGetUniformfv"));
               gDrawElementsInstanced = reinterpret_cast<DrawElementsInstancedFn>(resolveGl("glDrawElementsInstanced"));
 
+              std::vector<void *> hookedTargets;
               auto hookSymbol = [&](pl::memory::HookHandle &handle, void *lib, const char *symbol, void *detour, void **orig) {
                   void *target = dlsym(lib, symbol);
                   if (!target && lib == mGlesLibrary) target = dlsym(RTLD_DEFAULT, symbol);
@@ -1112,6 +1166,7 @@ jobs:
                   if (!handle.installed()) mSelf.getLogger().warn("hook failed: {}", symbol);
                   std::snprintf(buf, sizeof(buf), "hook %s at %p: %s", symbol, target, handle.installed() ? "installed" : "FAILED");
                   diag(buf);
+                  if (handle.installed()) hookedTargets.push_back(target);
               };
 
               // Hook this one first: it lets us wrap GL functions the game fetches with eglGetProcAddress.
@@ -1127,6 +1182,66 @@ jobs:
               hookSymbol(mDeleteProgramHook, mGlesLibrary, "glDeleteProgram", reinterpret_cast<void *>(&deleteProgramDetour), &gOrigDeleteProgram);
               hookSymbol(mDrawElementsHook, mGlesLibrary, "glDrawElements", reinterpret_cast<void *>(&drawElementsDetour), &gOrigDrawElements);
               hookSymbol(mProgramBinaryHook, mGlesLibrary, "glProgramBinary", reinterpret_cast<void *>(&programBinaryDetour), &gOrigProgramBinary);
+
+              // Extra routes. Minecraft may be linked against libGLESv2.so instead of libGLESv3.so (separate copies of the GL
+              // entry points), and it may draw with other functions than glDrawElements. Hook every candidate and count calls.
+              if (!mGles2Library) mGles2Library = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+              diag(std::string("libGLESv2.so handle: ") + (mGles2Library ? "opened" : "NOT available") + " | libGLESv3.so handle: " + (mGlesLibrary ? "opened" : "NOT available"));
+              auto hookExtra = [&](void *lib, const char *libName, const char *symbol, void *detour, void **origSlot) {
+                  if (!lib) return;
+                  char buf[200];
+                  void *target = dlsym(lib, symbol);
+                  if (!target) {
+                      std::snprintf(buf, sizeof(buf), "extra: %s not exported by %s", symbol, libName);
+                      diag(buf);
+                      return;
+                  }
+                  if (std::find(hookedTargets.begin(), hookedTargets.end(), target) != hookedTargets.end()) {
+                      std::snprintf(buf, sizeof(buf), "extra: %s in %s is the same function (%p) as one already hooked", symbol, libName, target);
+                      diag(buf);
+                      return;
+                  }
+                  // If the primary hook failed, this one provides the "call the real function" pointer; otherwise it gets a
+                  // throw-away slot (all copies of an entry point dispatch to the same driver function).
+                  auto dummy = std::make_unique<void *>(nullptr);
+                  void **slot = (*origSlot != nullptr) ? dummy.get() : origSlot;
+                  pl::memory::HookHandle handle(target, detour, slot);
+                  std::snprintf(buf, sizeof(buf), "extra hook %s in %s at %p: %s", symbol, libName, target, handle.installed() ? "installed" : "FAILED");
+                  diag(buf);
+                  if (handle.installed()) {
+                      hookedTargets.push_back(target);
+                      mExtraHooks.push_back(std::move(handle));
+                      mExtraDummies.push_back(std::move(dummy));
+                  }
+              };
+              struct MainFn {
+                  const char *name;
+                  void *detour;
+                  void **orig;
+              };
+              const MainFn mainFns[] = {
+                  {"glCreateShader", reinterpret_cast<void *>(&createShaderDetour), &gOrigCreateShader},
+                  {"glShaderSource", reinterpret_cast<void *>(&shaderSourceDetour), &gOrigShaderSource},
+                  {"glDeleteShader", reinterpret_cast<void *>(&deleteShaderDetour), &gOrigDeleteShader},
+                  {"glAttachShader", reinterpret_cast<void *>(&attachShaderDetour), &gOrigAttachShader},
+                  {"glLinkProgram", reinterpret_cast<void *>(&linkProgramDetour), &gOrigLinkProgram},
+                  {"glUseProgram", reinterpret_cast<void *>(&useProgramDetour), &gOrigUseProgram},
+                  {"glDeleteProgram", reinterpret_cast<void *>(&deleteProgramDetour), &gOrigDeleteProgram},
+                  {"glDrawElements", reinterpret_cast<void *>(&drawElementsDetour), &gOrigDrawElements},
+                  {"glProgramBinary", reinterpret_cast<void *>(&programBinaryDetour), &gOrigProgramBinary},
+              };
+              for (const MainFn &f : mainFns) hookExtra(mGles2Library, "libGLESv2.so", f.name, f.detour, f.orig);
+              const MainFn countFns[] = {
+                  {"glDrawArrays", reinterpret_cast<void *>(&drawArraysDetour), &gOrigDrawArrays},
+                  {"glDrawElementsInstanced", reinterpret_cast<void *>(&drawElementsInstancedDetour), &gOrigDrawElementsInstanced},
+                  {"glDrawRangeElements", reinterpret_cast<void *>(&drawRangeElementsDetour), &gOrigDrawRangeElements},
+                  {"glDrawArraysInstanced", reinterpret_cast<void *>(&drawArraysInstancedDetour), &gOrigDrawArraysInstanced},
+              };
+              for (const MainFn &f : countFns) {
+                  hookExtra(mGlesLibrary, "libGLESv3.so", f.name, f.detour, f.orig);
+                  hookExtra(mGles2Library, "libGLESv2.so", f.name, f.detour, f.orig);
+              }
+              logGraphicsLibraries("at enable");
 
               // Patching without the full set (compile checks, program tracking, draw hook) would risk a broken frame,
               // so it is all-or-nothing. Without the hooks the game simply renders as normal.
@@ -1171,11 +1286,14 @@ jobs:
               mDeleteProgramHook.reset();
               mDrawElementsHook.reset();
               mProgramBinaryHook.reset();
+              mExtraHooks.clear();
+              mExtraDummies.clear();
               mShaderHooksReady = false;
 
               gOrigSwapBuffers = gOrigCreateShader = gOrigShaderSource = gOrigEglGetProcAddress = nullptr;
               gOrigDeleteShader = gOrigAttachShader = gOrigLinkProgram = gOrigUseProgram = nullptr;
               gOrigDeleteProgram = gOrigDrawElements = gOrigProgramBinary = nullptr;
+              gOrigDrawArrays = gOrigDrawElementsInstanced = gOrigDrawRangeElements = gOrigDrawArraysInstanced = nullptr;
           }
 
           void GrassierGrassMod::onPresent() {
@@ -1192,15 +1310,21 @@ jobs:
                   if (lastStats.time_since_epoch().count() == 0) lastStats = now;
                   if (now - lastStats >= std::chrono::seconds(5)) {
                       lastStats = now;
-                      char buf[400];
+                      char buf[700];
                       std::snprintf(buf, sizeof(buf),
-                                    "stats: frames=%u eglLookups=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElements=%u | "
+                                    "stats: frames=%u eglLookups=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElements=%u glDrawArrays=%u glDrawElementsInstanced=%u glDrawRangeElements=%u glDrawArraysInstanced=%u | "
                                     "shaders=%u terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u binaries=%u | lastFrame: terrainDraws=%u grassDraws=%u",
                                     frame, gCalls[kCallEglLookup].load(), gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(),
-                                    gCalls[kCallUse].load(), gCalls[kCallDraw].load(), gStats.shadersAll.load(), gStats.vsOk.load(), gStats.fsOk.load(),
+                                    gCalls[kCallUse].load(), gCalls[kCallDraw].load(), gCalls[kCallDrawArrays].load(), gCalls[kCallDrawInstanced].load(),
+                                    gCalls[kCallDrawRange].load(), gCalls[kCallDrawArraysInstanced].load(), gStats.shadersAll.load(), gStats.vsOk.load(), gStats.fsOk.load(),
                                     gStats.programsPatched.load(), gStats.compileFallback.load() + gStats.linkFallback.load(), gStats.binaries.load(),
                                     gStats.lastTerrainDraws.load(), gStats.lastShellDraws.load());
                       diag(buf);
+                      static bool listed = false;
+                      if (!listed && frame > 400) {
+                          listed = true;
+                          logGraphicsLibraries("after 400 frames");
+                      }
                   }
               }
               gStats.lastTerrainDraws.store(gStats.terrainDraws.exchange(0, std::memory_order_relaxed), std::memory_order_relaxed);
