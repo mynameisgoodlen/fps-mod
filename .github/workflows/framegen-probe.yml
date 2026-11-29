@@ -1,4 +1,4 @@
-name: Levi FrameGen Probe (ARMv7)
+name: Levi FrameGen Probe (ARMv7) 2
 
 on:
   workflow_dispatch:
@@ -265,11 +265,11 @@ jobs:
                   if (enumerateDeviceExtensions != nullptr) {
                       uint32_t extensionCount = 0;
                       if (enumerateDeviceExtensions(devices[i], nullptr,
-                                                    &extensionCount) == VK_SUCCESS &&
+                                                    &extensionCount, nullptr) == VK_SUCCESS &&
                           extensionCount > 0) {
                           extensions.resize(extensionCount);
-                          enumerateDeviceExtensions(devices[i], extensions.data(),
-                                                    &extensionCount);
+                          enumerateDeviceExtensions(devices[i], nullptr,
+                                                    &extensionCount, extensions.data());
                       }
                   }
 
