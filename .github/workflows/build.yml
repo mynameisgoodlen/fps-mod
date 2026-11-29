@@ -17,539 +17,368 @@ jobs:
       - name: Write mod source
         run: |
           mkdir -p mod out
-          cat > mod/fpsboost.c <<'FPSBOOST_EOF'
-          /*
-           * FpsBoost 1.0 - LeviLauncher native mod, 32-bit ARM (armeabi-v7a)
-           *
-           * One source, three builds (define exactly one):
-           *   -DFB_OFF      libfpsboost_off.so      does nothing at all (baseline)
-           *   -DFB_EXP      libfpsboost.so          worker-thread experiment
-           *   -DFB_MEASURE  libfpsboost_measure.so  read-only thread/core report
-           *
-           * No hooks, no signals, no GL, no work on the game's MAIN or render thread.
-           * The only thing this file ever does is run ONE low-priority background
-           * thread that reads /proc/self/task.
-           *
-           * EXP: threads named "Thread-<N>" that have used >= min_cpu_ms of CPU are
-           * moved to the slow cores with a higher nice value. MINECRAFT MAIN and
-           * Rendering Pool are never touched. Nothing is pinned unless the CPU has a
-           * clearly faster set of >= 3 cores AND at least one slower core.
-           *
-           * Optional FpsBoost.cfg (key=value, '#' comments), looked up in
-           *   /sdcard/Android/media/<pkg>/   then   /sdcard/Android/data/<pkg>/files/
-           *   nice=4          EXP: nice added to moved workers (1..19)
-           *   min_cpu_ms=500  EXP: CPU time a Thread-N needs before it is moved
-           *   poll_ms=3000    EXP: scan interval
-           *   log=1           0 = create/write no log file at all
-           *   report_s=30     MEASURE: seconds between reports
-           */
-          #define _GNU_SOURCE
-          #include <stdbool.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <stdarg.h>
-          #include <errno.h>
-          #include <time.h>
-          #include <unistd.h>
-          #include <pthread.h>
-          #include <sched.h>
-          #include <dirent.h>
-          #include <link.h>
-          #include <sys/stat.h>
-          #include <sys/types.h>
-          #include <sys/resource.h>
-          #include <sys/syscall.h>
-          #include <sys/prctl.h>
-
-          #if (defined(FB_OFF) + defined(FB_EXP) + defined(FB_MEASURE)) != 1
-          #error "define exactly one of FB_OFF, FB_EXP, FB_MEASURE"
-          #endif
-
-          #define FB_VERSION "1.0"
-          #define FB_EXPORT __attribute__((visibility("default")))
-
-          #ifdef FB_OFF
-          /* ------------------------------------------------------------------ OFF */
-          FB_EXPORT bool PLMod_Load(void)    { return true; }
-          FB_EXPORT bool PLMod_Enable(void)  { return true; }
-          FB_EXPORT bool PLMod_Disable(void) { return true; }
-          FB_EXPORT bool PLMod_Unload(void)  { return true; }
-          FB_EXPORT bool LeviMod_Load(void)  { return true; }
-          #else
-          /* ------------------------------------------------------- EXP / MEASURE */
-
-          /* Overridable only so the host tests can use a fake /proc and /sys. */
-          #ifndef FB_TASK_DIR
-          #define FB_TASK_DIR "/proc/self/task"
-          #endif
-          #ifndef FB_CPU_DIR
-          #define FB_CPU_DIR "/sys/devices/system/cpu"
-          #endif
-          #ifndef FB_CMDLINE
-          #define FB_CMDLINE "/proc/self/cmdline"
-          #endif
-          #ifndef FB_GAME_LIB
-          #define FB_GAME_LIB "libminecraftpe.so"
-          #endif
-          #ifndef FB_MEDIA_ROOT
-          #define FB_MEDIA_ROOT "/sdcard/Android/media"
-          #endif
-          #ifndef FB_DATA_ROOT
-          #define FB_DATA_ROOT "/sdcard/Android/data"
-          #endif
-          #ifndef FB_NCPU
-          #define FB_NCPU() ((int)sysconf(_SC_NPROCESSORS_CONF))
-          #endif
-
-          #define MAXT   1024
-          #define MAXCPU 32
-
-          #ifdef FB_EXP
-          #define FB_VARIANT "exp"
-          #define FB_LOG_CAP 40          /* the exp build can never write more than this */
-          #else
-          #define FB_VARIANT "measure"
-          #define FB_LOG_CAP 0           /* 0 = no cap (one report every report_s) */
-          #endif
-
-          struct cfg { int nice, min_cpu_ms, poll_ms, log, report_s; };
-          static struct cfg g_cfg = { 4, 500, 3000, 1, 30 };
-
-          static volatile int g_stop;
-          static volatile int g_active = 1;
-          static int g_started;
-          static pthread_t g_thr;
-          static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
-
-          static char g_pkg[96];
-          static char g_dirs[2][200];
-          static int  g_ndirs;
-          static char g_logpath[512];
-          static int  g_log_lines;
-
-          /* ---------------------------------------------------------------- utils */
-          #ifdef FB_MEASURE
-          static long long now_ms(void) {
-              struct timespec ts;
-              clock_gettime(CLOCK_MONOTONIC, &ts);
-              return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-          }
-          #endif
-          static void sleep_ms(int ms) {
-              struct timespec ts;
-              ts.tv_sec = ms / 1000;
-              ts.tv_nsec = (long)(ms % 1000) * 1000000L;
-              nanosleep(&ts, NULL);
-          }
-          static int clampi(long v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : (int)v); }
-
-          __attribute__((format(printf, 1, 2)))
-          static void flog(const char *fmt, ...) {
-              if (!g_cfg.log || !g_logpath[0]) return;
-              if (FB_LOG_CAP > 0 && g_log_lines >= FB_LOG_CAP) return;
-              FILE *f = fopen(g_logpath, "a");
-              if (!f) return;
-              time_t t = time(NULL);
-              struct tm tm;
-              localtime_r(&t, &tm);
-              fprintf(f, "[%02d:%02d:%02d] ", tm.tm_hour, tm.tm_min, tm.tm_sec);
-              va_list ap;
-              va_start(ap, fmt);
-              vfprintf(f, fmt, ap);
-              va_end(ap);
-              fputc('\n', f);
-              g_log_lines++;
-              if (FB_LOG_CAP > 0 && g_log_lines >= FB_LOG_CAP)
-                  fprintf(f, "[--:--:--] log cap (%d lines) reached, silent from here\n", FB_LOG_CAP);
-              fclose(f);
-          }
-
-          static void init_paths(void) {
-              char buf[96];
-              size_t n = 0;
-              FILE *f = fopen(FB_CMDLINE, "r");
-              if (f) { n = fread(buf, 1, sizeof buf - 1, f); fclose(f); }
-              buf[n] = 0;
-              char *c = strchr(buf, ':');
-              if (c) *c = 0;
-              int ok = buf[0] != 0 && strchr(buf, '.') != NULL;
-              for (const char *p = buf; ok && *p; p++)
-                  if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
-                        (*p >= '0' && *p <= '9') || *p == '.' || *p == '_')) ok = 0;
-              snprintf(g_pkg, sizeof g_pkg, "%s", ok ? buf : "org.levimc.launcher");
-              snprintf(g_dirs[0], sizeof g_dirs[0], "%s/%s", FB_MEDIA_ROOT, g_pkg);
-              snprintf(g_dirs[1], sizeof g_dirs[1], "%s/%s/files", FB_DATA_ROOT, g_pkg);
-              g_ndirs = 2;
-          }
-
-          /* Only called when log=1: probes the dirs in order and remembers the first writable one. */
-          static void choose_logpath(void) {
-              g_logpath[0] = 0;
-              for (int i = 0; i < g_ndirs && !g_logpath[0]; i++) {
-                  if (i == 0) mkdir(g_dirs[0], 0775);
-                  char p[512];
-                  snprintf(p, sizeof p, "%s/FpsBoost.log", g_dirs[i]);
-                  FILE *t = fopen(p, "a");
-                  if (t) { fclose(t); snprintf(g_logpath, sizeof g_logpath, "%s", p); }
-              }
-          }
-
-          static int load_cfg(char *used, size_t usedlen) {
-              for (int d = 0; d < g_ndirs; d++) {
-                  char p[512];
-                  snprintf(p, sizeof p, "%s/FpsBoost.cfg", g_dirs[d]);
-                  FILE *f = fopen(p, "r");
-                  if (!f) continue;
-                  char line[160];
-                  while (fgets(line, sizeof line, f)) {
-                      char *s = line;
-                      while (*s == ' ' || *s == '\t') s++;
-                      if (*s == '#' || *s == ';' || *s == '\n' || *s == '\r' || !*s) continue;
-                      char *eq = strchr(s, '=');
-                      if (!eq) continue;
-                      *eq = 0;
-                      char *k = s, *v = eq + 1;
-                      for (char *e = k + strlen(k); e > k && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = 0;
-                      while (*v == ' ' || *v == '\t') v++;
-                      long x = strtol(v, NULL, 10);
-                      if      (!strcmp(k, "nice"))        g_cfg.nice       = clampi(x, 1, 19);
-                      else if (!strcmp(k, "min_cpu_ms"))  g_cfg.min_cpu_ms = clampi(x, 0, 60000);
-                      else if (!strcmp(k, "poll_ms"))     g_cfg.poll_ms    = clampi(x, 500, 30000);
-                      else if (!strcmp(k, "log"))         g_cfg.log        = x != 0;
-                      else if (!strcmp(k, "report_s"))    g_cfg.report_s   = clampi(x, 5, 600);
-                  }
-                  fclose(f);
-                  snprintf(used, usedlen, "%s", p);
-                  return 1;
-              }
-              return 0;
-          }
-
-          /* ---------------------------------------------------------- core choice */
-          struct cores {
-              int n, ok, nfast, nslow;
-              long khz[MAXCPU];
-              cpu_set_t fast, slow;
-              char why[96];
-          };
-
-          static void mask_str(const cpu_set_t *m, int n, char *out, size_t len) {
-              size_t o = 0;
-              int i = 0;
-              out[0] = 0;
-              while (i < n) {
-                  if (!CPU_ISSET(i, m)) { i++; continue; }
-                  int j = i;
-                  while (j + 1 < n && CPU_ISSET(j + 1, m)) j++;
-                  int w = (j > i) ? snprintf(out + o, len - o, "%s%d-%d", o ? "," : "", i, j)
-                                  : snprintf(out + o, len - o, "%s%d", o ? "," : "", i);
-                  if (w < 0 || (size_t)w >= len - o) break;
-                  o += (size_t)w;
-                  i = j + 1;
-              }
-              if (!o) snprintf(out, len, "-");
-          }
-
-          /* fast = cores >= 90% of the top max freq. Pin only if the cores clearly
-           * differ (>10%), fast has >= 3 cores and there is >= 1 slower core.
-           * Cores whose max freq is unreadable are ignored (in neither set). */
-          static void pick_cores(struct cores *c) {
-              memset(c, 0, sizeof *c);
-              CPU_ZERO(&c->fast);
-              CPU_ZERO(&c->slow);
-              int n = FB_NCPU();
-              if (n < 1) n = 1;
-              if (n > MAXCPU) n = MAXCPU;
-              c->n = n;
-              long mx = 0, mn = 0;
-              for (int i = 0; i < n; i++) {
-                  char p[160];
-                  snprintf(p, sizeof p, FB_CPU_DIR "/cpu%d/cpufreq/cpuinfo_max_freq", i);
-                  FILE *f = fopen(p, "r");
-                  long v = 0;
-                  if (f) { if (fscanf(f, "%ld", &v) != 1) v = 0; fclose(f); }
-                  if (v < 0) v = 0;
-                  c->khz[i] = v;
-                  if (v > mx) mx = v;
-                  if (v > 0 && (mn == 0 || v < mn)) mn = v;
-              }
-              if (mx == 0) { snprintf(c->why, sizeof c->why, "max freq unreadable"); return; }
-              if ((long long)(mx - mn) * 100 < (long long)mx * 10) {
-                  snprintf(c->why, sizeof c->why, "cores look alike (%ld-%ld MHz)", mn / 1000, mx / 1000);
-                  return;
-              }
-              for (int i = 0; i < n; i++) {
-                  if (c->khz[i] <= 0) continue;
-                  if ((long long)c->khz[i] * 100 >= (long long)mx * 90) { CPU_SET(i, &c->fast); c->nfast++; }
-                  else                                                   { CPU_SET(i, &c->slow); c->nslow++; }
-              }
-              if (c->nfast < 3) { snprintf(c->why, sizeof c->why, "fast set has %d cores (need >= 3)", c->nfast); return; }
-              if (c->nslow < 1) { snprintf(c->why, sizeof c->why, "no slower cores"); return; }
-              c->ok = 1;
-          }
-
-          /* -------------------------------------------------------------- threads */
-          struct thr { int tid; int cpu; unsigned long long ticks; char name[20]; };
-
-          static int read_thr(int tid, struct thr *t) {
-              char path[96], buf[1024];
-              snprintf(path, sizeof path, FB_TASK_DIR "/%d/stat", tid);
-              FILE *f = fopen(path, "r");
-              if (!f) return 0;
-              size_t n = fread(buf, 1, sizeof buf - 1, f);
-              fclose(f);
-              buf[n] = 0;
-              char *lp = strchr(buf, '('), *rp = strrchr(buf, ')');
-              if (!lp || !rp || rp < lp) return 0;
-              size_t nl = (size_t)(rp - lp - 1);
-              if (nl >= sizeof t->name) nl = sizeof t->name - 1;
-              memcpy(t->name, lp + 1, nl);
-              t->name[nl] = 0;
-              /* fields after ")": 3=state ... 14=utime 15=stime ... 39=processor */
-              char *p = rp + 1;
-              int field = 3, have = 0;
-              unsigned long long ut = 0, st = 0;
-              t->cpu = -1;
-              while (*p) {
-                  while (*p == ' ') p++;
-                  if (!*p || *p == '\n') break;
-                  char *e = p;
-                  while (*e && *e != ' ' && *e != '\n') e++;
-                  if (field == 14)      { ut = strtoull(p, NULL, 10); have |= 1; }
-                  else if (field == 15) { st = strtoull(p, NULL, 10); have |= 2; }
-                  else if (field == 39) { t->cpu = atoi(p); break; }
-                  field++;
-                  p = e;
-              }
-              if (have != 3) return 0;
-              t->tid = tid;
-              t->ticks = ut + st;
-              return 1;
-          }
-
-          static int snapshot(struct thr *out, int max) {
-              DIR *d = opendir(FB_TASK_DIR);
-              if (!d) return 0;
-              int n = 0;
-              struct dirent *e;
-              while (n < max && (e = readdir(d)) != NULL) {
-                  if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-                  if (read_thr(atoi(e->d_name), &out[n])) n++;
-              }
-              closedir(d);
-              return n;
-          }
-
-          static int phdr_cb(struct dl_phdr_info *i, size_t sz, void *d) {
-              (void)sz;
-              if (i->dlpi_name && strstr(i->dlpi_name, FB_GAME_LIB)) { *(int *)d = 1; return 1; }
-              return 0;
-          }
-          static int game_loaded(void) {
-              static int found;
-              if (found) return 1;
-              int f = 0;
-              dl_iterate_phdr(phdr_cb, &f);
-              if (f) found = 1;
-              return found;
-          }
-
-          /* ------------------------------------------------------------------ EXP */
-          #ifdef FB_EXP
-          static int is_worker_name(const char *s) {
-              if (strncmp(s, "Thread-", 7) != 0) return 0;
-              s += 7;
-              if (!*s) return 0;
-              for (; *s; s++) if (*s < '0' || *s > '9') return 0;
-              return 1;
-          }
-
-          static int g_done[MAXT];
-          static unsigned char g_seen[MAXT];
-          static int g_ndone;
-
-          /* One scan. Returns how many threads were moved in this pass. */
-          static int exp_scan(const cpu_set_t *slow, int self) {
-              static struct thr cur[MAXT];
-              long hz = sysconf(_SC_CLK_TCK);
-              if (hz < 1) hz = 100;
-              int n = snapshot(cur, MAXT), moved = 0;
-              memset(g_seen, 0, sizeof g_seen);
-              for (int i = 0; i < n; i++) {
-                  struct thr *t = &cur[i];
-                  int j = 0;
-                  while (j < g_ndone && g_done[j] != t->tid) j++;
-                  if (j < g_ndone) { g_seen[j] = 1; continue; }
-                  if (t->tid == self || !is_worker_name(t->name)) continue;
-                  long long ms = (long long)(t->ticks * 1000ULL / (unsigned long long)hz);
-                  if (ms < g_cfg.min_cpu_ms) continue;
-                  int a = sched_setaffinity((pid_t)t->tid, sizeof *slow, slow);
-                  int ae = a ? errno : 0;
-                  int p = setpriority(PRIO_PROCESS, (id_t)t->tid, g_cfg.nice);
-                  int pe = p ? errno : 0;
-                  if (g_ndone < MAXT) { g_done[g_ndone] = t->tid; g_seen[g_ndone] = 1; g_ndone++; }
-                  moved++;
-                  flog("moved %s/%d (%lld ms CPU so far): affinity %s, nice %s", t->name, t->tid, ms,
-                       a ? "FAILED" : "ok", p ? "FAILED" : "ok");
-                  if (a || p) flog("  errno: affinity=%d nice=%d", ae, pe);
-              }
-              int k = 0;                              /* forget threads that are gone */
-              for (int j = 0; j < g_ndone; j++)
-                  if (g_seen[j]) g_done[k++] = g_done[j];
-              g_ndone = k;
-              return moved;
-          }
-          #endif
-
-          /* -------------------------------------------------------------- MEASURE */
-          #ifdef FB_MEASURE
-          struct row { int tid, pct10, cpu; char name[20]; };
-          static struct thr g_prev[MAXT];
-          static int g_nprev;
-          static long long g_prev_ms;
-
-          static int cmp_row(const void *a, const void *b) {
-              return ((const struct row *)b)->pct10 - ((const struct row *)a)->pct10;
-          }
-
-          static void measure_tick(const struct cores *cs, int self) {
-              static struct thr cur[MAXT];
-              static struct row rows[MAXT];
-              long hz = sysconf(_SC_CLK_TCK);
-              if (hz < 1) hz = 100;
-              long long t = now_ms();
-              int n = snapshot(cur, MAXT);
-              if (g_prev_ms > 0 && t > g_prev_ms) {
-                  long long dt = t - g_prev_ms;
-                  int nr = 0;
-                  long long total = 0, fastp = 0, slowp = 0;
-                  for (int i = 0; i < n; i++) {
-                      if (cur[i].tid == self) continue;
-                      unsigned long long d = cur[i].ticks;
-                      for (int j = 0; j < g_nprev; j++)
-                          if (g_prev[j].tid == cur[i].tid) {
-                              d = cur[i].ticks >= g_prev[j].ticks ? cur[i].ticks - g_prev[j].ticks : 0;
-                              break;
-                          }
-                      long long dms = (long long)(d * 1000ULL / (unsigned long long)hz);
-                      int pct10 = (int)(dms * 1000 / dt);
-                      total += pct10;
-                      if (cs->ok && cur[i].cpu >= 0 && cur[i].cpu < MAXCPU) {
-                          if (CPU_ISSET(cur[i].cpu, &cs->fast)) fastp += pct10;
-                          else if (CPU_ISSET(cur[i].cpu, &cs->slow)) slowp += pct10;
-                      }
-                      rows[nr].tid = cur[i].tid;
-                      rows[nr].pct10 = pct10;
-                      rows[nr].cpu = cur[i].cpu;
-                      snprintf(rows[nr].name, sizeof rows[nr].name, "%s", cur[i].name);
-                      nr++;
-                  }
-                  qsort(rows, (size_t)nr, sizeof rows[0], cmp_row);
-                  char mhz[200] = "";
-                  size_t o = 0;
-                  for (int i = 0; i < cs->n && o + 12 < sizeof mhz; i++) {
-                      char p[160];
-                      snprintf(p, sizeof p, FB_CPU_DIR "/cpu%d/cpufreq/scaling_cur_freq", i);
-                      FILE *f = fopen(p, "r");
-                      long v = -1;
-                      if (f) { if (fscanf(f, "%ld", &v) != 1) v = -1; fclose(f); }
-                      int w = v >= 0 ? snprintf(mhz + o, sizeof mhz - o, " %ld", v / 1000)
-                                     : snprintf(mhz + o, sizeof mhz - o, " ?");
-                      if (w > 0) o += (size_t)w;
-                  }
-                  flog("MEASURE %lld.%lld s | %d threads | process %lld.%lld cores | by last cpu: fast %lld.%lld slow %lld.%lld (approx) | cur MHz:%s",
-                       dt / 1000, (dt % 1000) / 100, nr, total / 1000, (total / 100) % 10,
-                       fastp / 1000, (fastp / 100) % 10, slowp / 1000, (slowp / 100) % 10, mhz);
-                  for (int i = 0; i < nr && i < 16 && rows[i].pct10 >= 30; i++)
-                      flog("  [%s] tid %d  %d.%d%%  last cpu %d", rows[i].name, rows[i].tid,
-                           rows[i].pct10 / 10, rows[i].pct10 % 10, rows[i].cpu);
-              }
-              memcpy(g_prev, cur, (size_t)n * sizeof cur[0]);
-              g_nprev = n;
-              g_prev_ms = t;
-          }
-          #endif
-
-          /* --------------------------------------------------------------- worker */
-          static void *worker(void *arg) {
-              (void)arg;
-              prctl(PR_SET_NAME, "FpsBoost-bg", 0, 0, 0);
-              int self = (int)syscall(__NR_gettid);
-              setpriority(PRIO_PROCESS, (id_t)self, 19);
-
-              init_paths();
-              char used[512] = "";
-              int have_cfg = load_cfg(used, sizeof used);
-              if (g_cfg.log) choose_logpath();
-              struct cores cs;
-              pick_cores(&cs);
-
-              flog("=== FpsBoost %s (%s) pid %d ===", FB_VERSION, FB_VARIANT, (int)getpid());
-              flog("config: %s", have_cfg ? used : "none, built-in defaults");
-              {
-                  char f[64], s[64];
-                  mask_str(&cs.fast, cs.n, f, sizeof f);
-                  mask_str(&cs.slow, cs.n, s, sizeof s);
-                  if (cs.ok) flog("cores: fast %s (%d), slow %s (%d)", f, cs.nfast, s, cs.nslow);
-                  else       flog("cores: not splitting (%s)", cs.why);
-              }
-          #ifdef FB_EXP
-              flog("exp: Thread-N with >= %d ms CPU -> slow cores, nice +%d, poll %d ms%s",
-                   g_cfg.min_cpu_ms, g_cfg.nice, g_cfg.poll_ms, cs.ok ? "" : " | DISABLED on this CPU");
-              if (cs.ok) sched_setaffinity((pid_t)self, sizeof cs.slow, &cs.slow);   /* keep the helper off the fast cores */
-              int interval = g_cfg.poll_ms;
-          #else
-              flog("measure: report every %d s, nothing is changed", g_cfg.report_s);
-              int interval = g_cfg.report_s * 1000;
-          #endif
-
-              int announced = 0, wait = 1000;
-              for (;;) {
-                  for (int w = 0; w < wait && !g_stop; w += 100) sleep_ms(100);
-                  if (g_stop) break;
-                  if (!g_active) continue;
-                  if (!game_loaded()) { wait = 1000; continue; }
-                  if (!announced) { announced = 1; flog("game library present, running"); }
-                  wait = interval;
-          #ifdef FB_EXP
-                  if (cs.ok) exp_scan(&cs.slow, self);
-          #else
-                  measure_tick(&cs, self);
-          #endif
-              }
-              return NULL;
-          }
-
-          /* -------------------------------------------------------------- exports */
-          static void stop_worker(void) {
-              pthread_mutex_lock(&g_mx);
-              if (g_started) { g_stop = 1; pthread_join(g_thr, NULL); g_started = 0; }
-              pthread_mutex_unlock(&g_mx);
-          }
-
-          FB_EXPORT bool PLMod_Load(void) {
-              pthread_mutex_lock(&g_mx);
-              if (!g_started) {
-                  g_stop = 0;
-                  if (pthread_create(&g_thr, NULL, worker, NULL) == 0) g_started = 1;
-              }
-              pthread_mutex_unlock(&g_mx);
-              return true;                      /* never fail the load, the game must start either way */
-          }
-          FB_EXPORT bool PLMod_Enable(void)  { g_active = 1; return true; }
-          FB_EXPORT bool PLMod_Disable(void) { g_active = 0; return true; }   /* stops further moves; does not undo earlier ones */
-          FB_EXPORT bool PLMod_Unload(void)  { stop_worker(); return true; }
-          FB_EXPORT bool LeviMod_Load(void)  { return PLMod_Load(); }
-          #endif
-          FPSBOOST_EOF
+          base64 -d <<'FPSBOOST_B64' | gunzip > mod/fpsboost.c
+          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
+          taHej4fxdeLNDegFWcaaNjbP+T8JIGO8HgUBAA==
+          FPSBOOST_B64
 
       - name: Verify the source arrived intact
         run: |
           wc -l mod/fpsboost.c
-          echo "9b0dee871f2cb324a377a1eb1d17bea6373c488982ef5b1f7f5518ea2e8c22ac  mod/fpsboost.c" | sha256sum -c - || { echo "Source was damaged when pasting build.yml - paste it again completely"; exit 1; }
+          echo "01ab7340c663d72dae3ca01d73157bb35489d2e1d8c6afacc91a34fd0ebbf259  mod/fpsboost.c" | sha256sum -c - || { echo "Source was damaged when pasting build.yml - paste it again completely"; exit 1; }
 
-      - name: Compile 3 variants (armeabi-v7a, API 21)
+      - name: Compile 5 variants (armeabi-v7a, API 21)
         run: |
           set -eu
           NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
@@ -565,7 +394,9 @@ jobs:
           FLAGS="-shared -fPIC -O2 -Wall -Wextra -std=gnu11 -fvisibility=hidden -Wl,--build-id -Wl,-z,noexecstack -s"
           "$CC" $FLAGS -DFB_OFF     -o out/libfpsboost_off.so     mod/fpsboost.c
           "$CC" $FLAGS -DFB_EXP     -o out/libfpsboost.so         mod/fpsboost.c
-          "$CC" $FLAGS -DFB_MEASURE -o out/libfpsboost_measure.so mod/fpsboost.c
+          "$CC" $FLAGS -DFB_MEASURE -o out/libfpsboost_measure.so mod/fpsboost.c -ldl
+          "$CC" $FLAGS -DFB_CULL    -o out/libfpsboost_cull.so    mod/fpsboost.c -ldl
+          "$CC" $FLAGS -DFB_CULL -DFB_FG -o out/libfpsboost_fg.so mod/fpsboost.c -ldl
           ls -la out
 
           for f in out/*.so; do
@@ -582,18 +413,34 @@ jobs:
 
           # Guarantees, checked on the real binaries:
           # the OFF build imports nothing that could do work,
-          if "$NM" -D --undefined-only out/libfpsboost_off.so | grep -E "pthread_create|fopen|sched_setaffinity|setpriority|opendir"; then
+          if "$NM" -D --undefined-only out/libfpsboost_off.so | grep -E "pthread_create|fopen|sched_setaffinity|setpriority|opendir|dlsym|dlopen"; then
             echo "OFF build is not empty"; exit 1
           fi
-          # and the MEASURE build cannot change affinity.
+          # the MEASURE build cannot change affinity,
           if "$NM" -D --undefined-only out/libfpsboost_measure.so | grep -q "sched_setaffinity"; then
             echo "MEASURE build can change affinity"; exit 1
           fi
+          # only the CULL and FG builds contain any hook code,
+          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_measure.so; do
+            if grep -aq "pl_hook" "$f"; then echo "$f contains hook code"; exit 1; fi
+          done
+          grep -aq "pl_hook" out/libfpsboost_cull.so || { echo "CULL build has no hook code"; exit 1; }
+          grep -aq "pl_hook" out/libfpsboost_fg.so || { echo "FG build has no hook code"; exit 1; }
+          # only the FG build touches the graphics (EGL),
+          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_measure.so out/libfpsboost_cull.so; do
+            if grep -aq "eglSwapBuffers" "$f"; then echo "$f contains graphics code"; exit 1; fi
+          done
+          grep -aq "eglSwapBuffers" out/libfpsboost_fg.so || { echo "FG build has no graphics code"; exit 1; }
+          # and only the MEASURE build uses signals / timers (the profiler).
+          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_cull.so out/libfpsboost_fg.so; do
+            if "$NM" -D --undefined-only "$f" | grep -E "setitimer|sigaction"; then echo "$f uses signals"; exit 1; fi
+          done
+          "$NM" -D --undefined-only out/libfpsboost_measure.so | grep -q "setitimer" || { echo "MEASURE build has no profiler timer"; exit 1; }
           echo "checks passed"
 
       - name: Upload mods
         uses: actions/upload-artifact@v4
         with:
-          name: fpsboost-1.0
+          name: fpsboost-1.5
           path: out/*.so
           if-no-files-found: error
