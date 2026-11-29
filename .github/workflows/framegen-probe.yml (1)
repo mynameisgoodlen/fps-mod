@@ -1,0 +1,585 @@
+name: Levi FrameGen Probe (ARMv7)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout ARMv7 launcher branch and submodules
+        uses: actions/checkout@v7
+        with:
+          repository: mynameisgoodlen/LeviDroid-Modder
+          ref: fix/pin-armv7-preloader
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Generate native probe source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f app/src/main/cpp/preloader/CMakeLists.txt
+          mkdir -p "$RUNNER_TEMP/levi-framegen-probe"
+
+          cat > "$RUNNER_TEMP/levi-framegen-probe/CMakeLists.txt" <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(levi_framegen_probe LANGUAGES C CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "This workflow must use the Android NDK toolchain.")
+          endif()
+          if(NOT "${CMAKE_ANDROID_ARCH_ABI}" STREQUAL "armeabi-v7a")
+              message(FATAL_ERROR "This workflow must build the Android ARMv7 ABI.")
+          endif()
+
+          if(NOT EXISTS "${PRELOADER_ANDROID_ROOT}/CMakeLists.txt")
+              message(FATAL_ERROR "The pinned ARMv7 preloader submodule is missing.")
+          endif()
+
+          add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+
+          find_library(EGL_LIB EGL REQUIRED)
+          find_library(GLESV2_LIB GLESv2 REQUIRED)
+          find_library(LOG_LIB log REQUIRED)
+          find_library(DL_LIB dl REQUIRED)
+
+          add_library(levi_framegen_probe SHARED framegen_probe.cpp)
+          target_include_directories(levi_framegen_probe PRIVATE
+              "${PRELOADER_ANDROID_ROOT}/include"
+          )
+          target_link_libraries(levi_framegen_probe PRIVATE
+              preloader
+              ${EGL_LIB}
+              ${GLESV2_LIB}
+              ${LOG_LIB}
+              ${DL_LIB}
+          )
+          set_target_properties(levi_framegen_probe PROPERTIES
+              OUTPUT_NAME "levi_framegen_probe"
+              LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/out/${ANDROID_ABI}"
+              CXX_VISIBILITY_PRESET default
+              VISIBILITY_INLINES_HIDDEN OFF
+          )
+          CMAKE
+
+          cat > "$RUNNER_TEMP/levi-framegen-probe/framegen_probe.cpp" <<'CPP'
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          #include <EGL/egl.h>
+          #include <EGL/eglext.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <vulkan/vulkan.h>
+
+          #include <atomic>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <dlfcn.h>
+          #include <memory>
+          #include <string>
+          #include <vector>
+
+          namespace {
+
+          constexpr const char *kTag = "LeviFrameGenProbe";
+          #define PROBE_LOG(...) __android_log_print(ANDROID_LOG_INFO, kTag, __VA_ARGS__)
+          #define PROBE_ERROR(...) __android_log_print(ANDROID_LOG_ERROR, kTag, __VA_ARGS__)
+
+          using EglSwapFunction = EGLBoolean (EGLAPIENTRY *)(EGLDisplay, EGLSurface);
+
+          pl::memory::FuncPtr g_originalSwap = nullptr;
+          std::atomic<bool> g_probeActive{false};
+          std::atomic<bool> g_contextReported{false};
+          std::atomic<bool> g_readbackTested{false};
+          std::atomic<uint64_t> g_swapCount{0};
+          uint64_t g_reportWindowStartNs = 0;
+
+          uint64_t monotonicNowNs() {
+              const auto now = std::chrono::steady_clock::now().time_since_epoch();
+              return static_cast<uint64_t>(
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+          }
+
+          bool containsExtension(const char *list, const char *name) {
+              if (list == nullptr || name == nullptr || *name == '\0') {
+                  return false;
+              }
+              const std::string all(list);
+              const std::string wanted(name);
+              size_t pos = all.find(wanted);
+              while (pos != std::string::npos) {
+                  const bool left = pos == 0 || all[pos - 1] == ' ';
+                  const size_t end = pos + wanted.size();
+                  const bool right = end == all.size() || all[end] == ' ';
+                  if (left && right) {
+                      return true;
+                  }
+                  pos = all.find(wanted, pos + 1);
+              }
+              return false;
+          }
+
+          bool containsVkExtension(const std::vector<VkExtensionProperties> &extensions,
+                                   const char *name) {
+              for (const auto &extension : extensions) {
+                  if (std::strcmp(extension.extensionName, name) == 0) {
+                      return true;
+                  }
+              }
+              return false;
+          }
+
+          void probeVulkan() {
+              void *vulkanLibrary = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+              if (vulkanLibrary == nullptr) {
+                  PROBE_LOG("Vulkan: libvulkan.so is not available to this app process.");
+                  return;
+              }
+
+              auto getProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(
+                  dlsym(vulkanLibrary, "vkGetInstanceProcAddr"));
+              if (getProc == nullptr) {
+                  PROBE_LOG("Vulkan: vkGetInstanceProcAddr is unavailable.");
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              auto createInstance = reinterpret_cast<PFN_vkCreateInstance>(
+                  getProc(VK_NULL_HANDLE, "vkCreateInstance"));
+              auto destroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(
+                  getProc(VK_NULL_HANDLE, "vkDestroyInstance"));
+              if (createInstance == nullptr || destroyInstance == nullptr) {
+                  PROBE_LOG("Vulkan: instance creation functions are unavailable.");
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              VkApplicationInfo applicationInfo{};
+              applicationInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+              applicationInfo.pApplicationName = "LeviFrameGenProbe";
+              applicationInfo.applicationVersion = 1;
+              applicationInfo.pEngineName = "LeviLauncher";
+              applicationInfo.engineVersion = 1;
+              applicationInfo.apiVersion = VK_API_VERSION_1_0;
+
+              VkInstanceCreateInfo createInfo{};
+              createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+              createInfo.pApplicationInfo = &applicationInfo;
+
+              VkInstance instance = VK_NULL_HANDLE;
+              const VkResult createResult =
+                  createInstance(&createInfo, nullptr, &instance);
+              if (createResult != VK_SUCCESS || instance == VK_NULL_HANDLE) {
+                  PROBE_LOG("Vulkan: vkCreateInstance failed with result %d.",
+                            static_cast<int>(createResult));
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              auto enumerateDevices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(
+                  getProc(instance, "vkEnumeratePhysicalDevices"));
+              auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(
+                  getProc(instance, "vkGetPhysicalDeviceProperties"));
+              auto getQueueFamilies =
+                  reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+                      getProc(instance, "vkGetPhysicalDeviceQueueFamilyProperties"));
+              auto enumerateDeviceExtensions =
+                  reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+                      getProc(instance, "vkEnumerateDeviceExtensionProperties"));
+
+              if (enumerateDevices == nullptr || getProperties == nullptr ||
+                  getQueueFamilies == nullptr) {
+                  PROBE_LOG("Vulkan: required physical-device functions are unavailable.");
+                  destroyInstance(instance, nullptr);
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              uint32_t deviceCount = 0;
+              VkResult enumerateResult =
+                  enumerateDevices(instance, &deviceCount, nullptr);
+              if (enumerateResult != VK_SUCCESS || deviceCount == 0) {
+                  PROBE_LOG("Vulkan: no usable physical GPU was enumerated (result=%d, count=%u).",
+                            static_cast<int>(enumerateResult), deviceCount);
+                  destroyInstance(instance, nullptr);
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              std::vector<VkPhysicalDevice> devices(deviceCount);
+              enumerateResult =
+                  enumerateDevices(instance, &deviceCount, devices.data());
+
+              if (enumerateResult != VK_SUCCESS) {
+                  PROBE_LOG("Vulkan: physical-device enumeration failed with result %d.",
+                            static_cast<int>(enumerateResult));
+                  destroyInstance(instance, nullptr);
+                  dlclose(vulkanLibrary);
+                  return;
+              }
+
+              for (uint32_t i = 0; i < deviceCount; ++i) {
+                  VkPhysicalDeviceProperties properties{};
+                  getProperties(devices[i], &properties);
+
+                  uint32_t queueCount = 0;
+                  getQueueFamilies(devices[i], &queueCount, nullptr);
+                  std::vector<VkQueueFamilyProperties> queues(queueCount);
+                  if (queueCount > 0) {
+                      getQueueFamilies(devices[i], &queueCount, queues.data());
+                  }
+
+                  bool computeQueue = false;
+                  for (const auto &queue : queues) {
+                      if (queue.queueCount > 0 &&
+                          (queue.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
+                          computeQueue = true;
+                          break;
+                      }
+                  }
+
+                  std::vector<VkExtensionProperties> extensions;
+                  if (enumerateDeviceExtensions != nullptr) {
+                      uint32_t extensionCount = 0;
+                      if (enumerateDeviceExtensions(devices[i], nullptr,
+                                                    &extensionCount, nullptr) == VK_SUCCESS &&
+                          extensionCount > 0) {
+                          extensions.resize(extensionCount);
+                          enumerateDeviceExtensions(devices[i], nullptr,
+                                                    &extensionCount, extensions.data());
+                      }
+                  }
+
+                  const bool ahb = containsVkExtension(
+                      extensions, "VK_ANDROID_external_memory_android_hardware_buffer");
+                  const bool externalMemory = containsVkExtension(
+                      extensions, "VK_KHR_external_memory");
+                  const bool ycbcr = containsVkExtension(
+                      extensions, "VK_KHR_sampler_ycbcr_conversion");
+
+                  PROBE_LOG(
+                      "Vulkan GPU %u: %s; API %u.%u.%u; compute=%s; AHardwareBuffer=%s; external-memory=%s; YCbCr=%s",
+                      i, properties.deviceName,
+                      VK_VERSION_MAJOR(properties.apiVersion),
+                      VK_VERSION_MINOR(properties.apiVersion),
+                      VK_VERSION_PATCH(properties.apiVersion),
+                      computeQueue ? "yes" : "no",
+                      ahb ? "yes" : "no",
+                      externalMemory ? "yes" : "no",
+                      ycbcr ? "yes" : "no");
+              }
+
+              destroyInstance(instance, nullptr);
+              dlclose(vulkanLibrary);
+          }
+
+          void reportEglAndGl(EGLDisplay display, EGLSurface surface) {
+              EGLint width = 0;
+              EGLint height = 0;
+              if (eglQuerySurface(display, surface, EGL_WIDTH, &width) != EGL_TRUE ||
+                  eglQuerySurface(display, surface, EGL_HEIGHT, &height) != EGL_TRUE ||
+                  width <= 0 || height <= 0) {
+                  PROBE_LOG("EGL: current draw surface dimensions are unavailable.");
+                  return;
+              }
+
+              const char *eglVendor = eglQueryString(display, EGL_VENDOR);
+              const char *eglVersion = eglQueryString(display, EGL_VERSION);
+              const char *eglExtensions = eglQueryString(display, EGL_EXTENSIONS);
+              const char *glVendor =
+                  reinterpret_cast<const char *>(glGetString(GL_VENDOR));
+              const char *glRenderer =
+                  reinterpret_cast<const char *>(glGetString(GL_RENDERER));
+              const char *glVersion =
+                  reinterpret_cast<const char *>(glGetString(GL_VERSION));
+
+              const bool presentationExtension = containsExtension(
+                  eglExtensions, "EGL_ANDROID_presentation_time");
+              const bool frameTimestamps = containsExtension(
+                  eglExtensions, "EGL_ANDROID_get_frame_timestamps");
+              const bool fenceSync = containsExtension(
+                  eglExtensions, "EGL_KHR_fence_sync");
+              const bool presentationProc =
+                  eglGetProcAddress("eglPresentationTimeANDROID") != nullptr;
+
+              PROBE_LOG("EGL: vendor=%s version=%s surface=%dx%d",
+                        eglVendor ? eglVendor : "unknown",
+                        eglVersion ? eglVersion : "unknown",
+                        width, height);
+              PROBE_LOG("GLES: vendor=%s renderer=%s version=%s",
+                        glVendor ? glVendor : "unknown",
+                        glRenderer ? glRenderer : "unknown",
+                        glVersion ? glVersion : "unknown");
+              PROBE_LOG(
+                  "Presentation: EGL_ANDROID_presentation_time=%s; proc=%s; EGL_ANDROID_get_frame_timestamps=%s; EGL_KHR_fence_sync=%s",
+                  presentationExtension ? "yes" : "no",
+                  presentationProc ? "yes" : "no",
+                  frameTimestamps ? "yes" : "no",
+                  fenceSync ? "yes" : "no");
+          }
+
+          void testFullFrameReadback(EGLDisplay display, EGLSurface surface) {
+              EGLint width = 0;
+              EGLint height = 0;
+              if (eglQuerySurface(display, surface, EGL_WIDTH, &width) != EGL_TRUE ||
+                  eglQuerySurface(display, surface, EGL_HEIGHT, &height) != EGL_TRUE ||
+                  width <= 0 || height <= 0) {
+                  PROBE_LOG("Framebuffer readback test skipped: invalid surface size.");
+                  return;
+              }
+
+              const uint64_t byteCount =
+                  static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4ULL;
+              if (byteCount == 0 || byteCount > 24ULL * 1024ULL * 1024ULL) {
+                  PROBE_LOG("Framebuffer readback test skipped: surface is too large (%dx%d).",
+                            width, height);
+                  return;
+              }
+
+              std::vector<uint8_t> pixels;
+              try {
+                  pixels.resize(static_cast<size_t>(byteCount));
+              } catch (...) {
+                  PROBE_ERROR("Framebuffer readback test failed: could not allocate %llu bytes.",
+                              static_cast<unsigned long long>(byteCount));
+                  return;
+              }
+
+              GLint previousFramebuffer = 0;
+              glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previousFramebuffer);
+              while (glGetError() != GL_NO_ERROR) {
+              }
+
+              const auto start = std::chrono::steady_clock::now();
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE,
+                           pixels.data());
+              const GLenum error = glGetError();
+              glBindFramebuffer(GL_FRAMEBUFFER,
+                                static_cast<GLuint>(previousFramebuffer));
+
+              const auto finish = std::chrono::steady_clock::now();
+              const double elapsedMs =
+                  std::chrono::duration<double, std::milli>(finish - start).count();
+
+              if (error == GL_NO_ERROR) {
+                  const size_t center =
+                      (static_cast<size_t>(height / 2) * static_cast<size_t>(width) +
+                       static_cast<size_t>(width / 2)) * 4;
+                  PROBE_LOG(
+                      "Framebuffer readback: OK; %dx%d; %llu bytes; %.2f ms; center RGBA=(%u,%u,%u,%u)",
+                      width, height,
+                      static_cast<unsigned long long>(byteCount), elapsedMs,
+                      pixels[center], pixels[center + 1],
+                      pixels[center + 2], pixels[center + 3]);
+              } else {
+                  PROBE_LOG("Framebuffer readback: FAILED; GL error=0x%x; %.2f ms.",
+                            error, elapsedMs);
+              }
+          }
+
+          void reportSwapRate() {
+              const uint64_t now = monotonicNowNs();
+              const uint64_t frame = g_swapCount.fetch_add(1) + 1;
+
+              if (frame == 1) {
+                  g_reportWindowStartNs = now;
+                  return;
+              }
+
+              if (frame % 120 == 0 && g_reportWindowStartNs != 0 &&
+                  now > g_reportWindowStartNs) {
+                  const double seconds =
+                      static_cast<double>(now - g_reportWindowStartNs) / 1000000000.0;
+                  const double fps = 120.0 / seconds;
+                  PROBE_LOG("Render swap rate: %.2f calls per second over 120 swaps.", fps);
+                  g_reportWindowStartNs = now;
+              }
+          }
+
+          EGLBoolean EGLAPIENTRY hookedEglSwapBuffers(EGLDisplay display,
+                                                      EGLSurface surface) {
+              const auto original = reinterpret_cast<EglSwapFunction>(g_originalSwap);
+              if (original == nullptr) {
+                  return EGL_FALSE;
+              }
+
+              if (g_probeActive.load(std::memory_order_relaxed)) {
+                  const EGLContext context = eglGetCurrentContext();
+                  const EGLSurface currentDrawSurface =
+                      eglGetCurrentSurface(EGL_DRAW);
+
+                  if (context != EGL_NO_CONTEXT && currentDrawSurface == surface) {
+                      if (!g_contextReported.exchange(true)) {
+                          reportEglAndGl(display, surface);
+                      }
+                      if (!g_readbackTested.exchange(true)) {
+                          testFullFrameReadback(display, surface);
+                      }
+                      reportSwapRate();
+                  }
+              }
+
+              return original(display, surface);
+          }
+
+          class LeviFrameGenProbe {
+          public:
+              static LeviFrameGenProbe &instance() {
+                  static LeviFrameGenProbe mod;
+                  return mod;
+              }
+
+              LeviFrameGenProbe() : mSelf(*pl::mod::NativeMod::current()) {}
+
+              bool load() {
+                  mSelf.getLogger().info(
+                      "Loaded. Enable this native mod to inspect the live game render path.");
+                  return true;
+              }
+
+              bool enable() {
+                  if (mSwapHook && mSwapHook->installed()) {
+                      return true;
+                  }
+
+                  if (mEglLibrary == nullptr) {
+                      mEglLibrary = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+                  }
+                  if (mEglLibrary == nullptr) {
+                      PROBE_ERROR("Could not open libEGL.so: %s", dlerror());
+                      return false;
+                  }
+
+                  void *target = dlsym(mEglLibrary, "eglSwapBuffers");
+                  if (target == nullptr) {
+                      PROBE_ERROR("Could not resolve eglSwapBuffers: %s", dlerror());
+                      return false;
+                  }
+
+                  g_contextReported.store(false);
+                  g_readbackTested.store(false);
+                  g_swapCount.store(0);
+                  g_reportWindowStartNs = 0;
+
+                  mSwapHook = std::make_unique<pl::memory::HookHandle>(
+                      reinterpret_cast<pl::memory::FuncPtr>(target),
+                      reinterpret_cast<pl::memory::FuncPtr>(&hookedEglSwapBuffers),
+                      &g_originalSwap);
+
+                  if (!mSwapHook->installed()) {
+                      mSwapHook.reset();
+                      PROBE_ERROR("Preloader could not hook eglSwapBuffers.");
+                      return false;
+                  }
+
+                  g_probeActive.store(true);
+                  mSelf.getLogger().info(
+                      "Hooked eglSwapBuffers. Running EGL/GLES, framebuffer-readback and Vulkan checks.");
+                  probeVulkan();
+                  return true;
+              }
+
+              bool disable() {
+                  g_probeActive.store(false);
+                  if (mSwapHook) {
+                      mSwapHook->reset();
+                      mSwapHook.reset();
+                  }
+                  mSelf.getLogger().info("Disabled and render hook removed.");
+                  return true;
+              }
+
+              bool unload() {
+                  disable();
+                  if (mEglLibrary != nullptr) {
+                      dlclose(mEglLibrary);
+                      mEglLibrary = nullptr;
+                  }
+                  mSelf.getLogger().info("Unloaded.");
+                  return true;
+              }
+
+          private:
+              pl::mod::NativeMod &mSelf;
+              void *mEglLibrary = nullptr;
+              std::unique_ptr<pl::memory::HookHandle> mSwapHook;
+          };
+
+          }
+
+          PL_REGISTER_MOD(LeviFrameGenProbe, LeviFrameGenProbe::instance())
+          CPP
+
+          cat > "$RUNNER_TEMP/levi-framegen-probe/manifest.json" <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "Levi FrameGen Compatibility Probe",
+            "author": "Levi FrameGen Lab",
+            "version": "0.1.0",
+            "description": "Checks the live EGL/GLES framebuffer, presentation timing and Vulkan compute support. This is a compatibility test, not the frame generator itself.",
+            "entry": "liblevi_framegen_probe.so",
+            "minecraft_versions": []
+          }
+          JSON
+
+      - name: Configure ARMv7 native build
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake \
+            -S "$RUNNER_TEMP/levi-framegen-probe" \
+            -B "$RUNNER_TEMP/levi-framegen-probe/build" \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DANDROID_ARM_NEON=ON \
+            -DPRELOADER_ANDROID_ROOT="$GITHUB_WORKSPACE/app/src/main/cpp/preloader" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build native mod
+        run: cmake --build "$RUNNER_TEMP/levi-framegen-probe/build" --target levi_framegen_probe --parallel 2
+
+      - name: Package and verify ARMv7 Levi mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          package="$RUNNER_TEMP/levi-framegen-probe/package"
+          mkdir -p "$package"
+          cp "$RUNNER_TEMP/levi-framegen-probe/manifest.json" "$package/manifest.json"
+          cp "$RUNNER_TEMP/levi-framegen-probe/build/out/armeabi-v7a/liblevi_framegen_probe.so" "$package/liblevi_framegen_probe.so"
+          file "$package/liblevi_framegen_probe.so"
+          readelf -h "$package/liblevi_framegen_probe.so" | grep -E "Class:.*ELF32|Machine:.*ARM"
+          (cd "$package" && zip -qr "$GITHUB_WORKSPACE/LeviFrameGenProbe-armv7.levipack" .)
+          unzip -l "$GITHUB_WORKSPACE/LeviFrameGenProbe-armv7.levipack"
+
+      - name: Upload Levi FrameGen probe package
+        uses: actions/upload-artifact@v7
+        with:
+          name: LeviFrameGenProbe-armv7
+          path: LeviFrameGenProbe-armv7.levipack
+          if-no-files-found: error
