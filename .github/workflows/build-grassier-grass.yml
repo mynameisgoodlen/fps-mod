@@ -1,10 +1,10 @@
-name: Build Grassier Grass 1.1 - Stability Fix First
+name: Build Grassier Grass 1.2 - Stability Fix First
 
 # ONE-FILE PROJECT: all mod code, shader patcher, tests, CMake and packager are
 # embedded below. Only the pinned LeviLauncher SDK and official game shader
 # reference are checked out as build inputs. No ZIP or loose source files needed.
 # Put this file at .github/workflows/build-grassier-grass.yml in a repository.
-# Run Actions -> Build Grassier Grass 1.1 - Stability Fix First.
+# Run Actions -> Build Grassier Grass 1.2 - Stability Fix First.
 
 on:
   workflow_dispatch:
@@ -2823,6 +2823,19 @@ jobs:
               if (!typeIs(scan.findIn("a_color0"), "vec4")) return no("no a_color0 vec4");
               if (!scan.hasIn("a_texcoord0") || !scan.hasIn("a_texcoord1")) return no("no a_texcoord0/1");
 
+              // The transparent terrain vertex shader has the same varying interface as
+              // AlphaTest.Vertex, but it applies distance-based alpha fading to translucent
+              // materials. It must not receive the grass-removal/grass-injection vertex hook:
+              // doing so would inject opaque grass into the transparent render pass and can
+              // cause angle-dependent popping and sorting artefacts. This signature is from
+              // the pinned RenderChunk shader source; keep a dedicated regression case below.
+              const bool distanceFadedTransparentVertex =
+                  source.find("0.949999988079071044921875") != std::string::npos &&
+                  source.find("var_ca76d.w = mix(var_9d5b1.w, 1.0, clamp(") != std::string::npos;
+              if (distanceFadedTransparentVertex) {
+                  return no("transparent pass (distance-faded vertex alpha)");
+              }
+
               // RenderChunk source files contain both INSTANCING branches. The lightweight
               // declaration scanner intentionally sees declarations inside #ifdef blocks,
               // so decide from the selected macro rather than treating every i_data input
@@ -3558,7 +3571,7 @@ jobs:
                   {"opaque_vs_billboard.vert", true, false, "billboard"},
                   {"opaque_vs_instanced.vert", true, false, "instanced"},
                   {"alphatest_vs.vert", true, true, "alpha-test terrain vertex"},
-                  {"transparent_vs.vert", true, false, "alpha-test/transparent"},
+                  {"transparent_vs.vert", true, false, "transparent"},
                   {"depthonly_vs.vert", true, false, nullptr},
                   {"opaque_fs_seasonsoff.frag", false, true, nullptr},
                   {"opaque_fs_seasonson.frag", false, false, "seasons"},
@@ -3740,6 +3753,8 @@ jobs:
           # The raw AlphaTest shader may contain a billboard-only cross() branch even when OFF is active.
           grep -Fq 'billboardOff = source.find("#define RENDER_AS_BILLBOARDS__OFF")' src/shader/ShaderPatcher.cpp
           grep -Fq 'raw AlphaTest vertex must qualify' tests/ShaderPatcherTest.cpp
+          grep -Fq 'distanceFadedTransparentVertex' src/shader/ShaderPatcher.cpp
+          grep -Fq 'transparent_vs.vert", true, false, "transparent"' tests/ShaderPatcherTest.cpp
 
           # Keep the per-leaf gradient explicit and continuous.
           grep -Fq 'smoothstep(0.0, 0.68, t)' src/blade/BladeRenderer.cpp
