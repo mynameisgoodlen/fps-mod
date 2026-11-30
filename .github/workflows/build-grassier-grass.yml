@@ -1,10 +1,10 @@
-name: Build Grassier Grass 1.2 - Stability Fix First
+name: Build Grassier Grass 1.4 - CPU Grass Prefilter (48 blades fixed)
 
 # ONE-FILE PROJECT: all mod code, shader patcher, tests, CMake and packager are
 # embedded below. Only the pinned LeviLauncher SDK and official game shader
 # reference are checked out as build inputs. No ZIP or loose source files needed.
 # Put this file at .github/workflows/build-grassier-grass.yml in a repository.
-# Run Actions -> Build Grassier Grass 1.2 - Stability Fix First.
+# Run Actions -> Build Grassier Grass 1.4 - CPU Grass Prefilter (48 blades fixed).
 
 on:
   workflow_dispatch:
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p stub src/gl src/shader src/blade tests tools
+          mkdir -p stub src/gl src/shader src/blade tests tools tests/host_stubs/pl/memory tests/host_stubs/pl/memory
           cat > 'CMakeLists.txt' <<'GG_EMBEDDED_FILE_00'
           cmake_minimum_required(VERSION 3.22)
           project(grassier_grass LANGUAGES CXX)
@@ -67,7 +67,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "1.1.0-stability-fix")
+          set(MOD_VERSION "1.4-cpu-grass-prefilter")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
 
@@ -167,69 +167,47 @@ jobs:
           }
           GG_EMBEDDED_FILE_01
           cat > 'README.md' <<'GG_EMBEDDED_FILE_02'
-          # Grassier Grass v1.1 — Chunk and Randomness Stability Fix
+          # Grassier Grass v1.4 — ARMv7 GPU workload reduction (48 blades fixed)
 
-          This revision prioritizes rendering stability: deterministic world-space randomness, per-quad index-run handling after chunk remeshes, buffer-cache invalidation, and alpha-test vanilla grass suppression qualification. The source/workflow still requires a GitHub ARMv7 build and in-game verification; it is not a prebuilt `.levipack`.
+          This native LeviLauncher / Minecraft Bedrock mod keeps **48 independently seeded blades per eligible grass block**. It does not reduce blade count, remove eligible grass blocks, lower render distance, or change screen resolution.
 
-          ## Visual geometry
+          ## Why v1.4
 
-          - 48 individual blades per nearby grass block, 32 at medium distance, 20 farther away (before the FPS quality governor).
-          - Blades are grouped into 12 near-field / 8 medium-field / 5 far-field four-blade micro-clusters per block.
-          - Independent world-stable yaw, height, color variation, lean and wind phase per blade; root clusters are hash-scattered through the block instead of placed on a visible 4×4 grid.
-          - Broad leaf-shaped ribbons with seven connected curved quad sections and a pointed tip near the camera (45 vertices / 15 triangles); five sections at medium distance (33 vertices / 11 triangles); four sections farther away (27 vertices / 9 triangles).
-          - Default height scale is 1.05. The generated geometry is anchored to world-space block coordinates so camera movement does not rescale or reposition blades.
-          - The FPS quality governor reduces the number of blades submitted, rather than merely changing a texture or shrinking the render resolution.
+          The v1.3 GPU pass submitted 48 × 3 vertices for every quad in an opaque terrain draw, then discarded non-grass faces inside the vertex shader. Even though only grass tops survived, the GPU still ran 144 vertex invocations for every terrain quad. A large chunk therefore produced a huge amount of wasted work and could collapse to 1 FPS.
+
+          ## v1.4 changes
+
+          - **CPU prefilter on cache miss:** map the source index and vertex buffers read-only, test each candidate quad's four positions and first-vertex biome tint using the same flat-top and green-tint rules as the shader, and keep only valid grass-top quads. Non-grass faces no longer launch 48 blade instances.
+          - **Cache positive and negative results:** store contiguous runs of grass quads by EBO/VBO IDs, offsets, formats, strides and draw range. Empty results are cached too, so ordinary opaque terrain draws are rejected cheaply on later frames.
+          - **Mutation-aware invalidation:** BufferData/SubData, writable mapping/unmapping, copies, deletes and context loss invalidate cached runs. A changed grass block causes only its rebuilt mesh range to be rescanned.
+          - **DrawArrays support:** the same CPU prefilter is applied to de-indexed 6-vertex quad lists.
+          - **Avoid repeated driver sync:** remove GL error drains from per-draw attribute queries; do not issue GLES 3.1-only relative-offset queries on the GLES 3.0 path.
+          - **Keep density untouched:** the renderer still submits 48 blade IDs for every selected grass-top quad. The FPS governor only changes leaf detail (3 / 9 / 15 vertices per blade).
+          - **Keep stable appearance:** world-space hashes and the green root/middle/tip color gradient remain.
+
+          ## Expected workload effect
+
+          Before v1.4, every opaque terrain quad was sent through the 48-blade generator before the shader discovered that most quads were not grass. After prefiltering, only CPU-confirmed grass-top quads are sent to the blade renderer. The savings depend on the proportion of grass blocks in each terrain draw and are not a measured FPS guarantee.
+
+          For actual grass blocks, the fixed 48 blade count remains unchanged. At the lowest leaf detail, 48 × 3 = 144 vertices are still submitted per eligible block; this is a geometry-detail setting, not a density reduction.
 
           ## Build
 
-          Use the included GitHub Actions workflow `build-grassier-grass.yml`. It builds the ARMv7 native library and packages the `.levipack` artifact if the required LeviLauncher/preloader SDK inputs are available in the workflow environment.
+          Use the single self-contained GitHub Actions file `build-grassier-grass.yml`. It embeds all source, tests, CMake and packaging instructions. It targets `armeabi-v7a`, Android API 29 and packages a `.levipack`.
 
-          ## Visual tuning in v1.0
+          ## Compatibility and limitations
 
-          - Leaf width was increased from 0.025–0.040 to 0.050–0.080 block units to avoid the v0.7 needle-like appearance without making the leaves oversized.
-          - Near blades now have eight profile rows plus a terminal point and stronger randomized centerline curvature; each leaf remains a simple flat polygon, but independent yaw/lean creates a volumetric canopy.
-          - Mid-section width is maintained longer before the tip taper; roots use a golden-angle spread around hash-scattered cluster centres.
-          - Blade planes fan within each tuft around a shared growth heading; the preview uses the same placement/profile rules.
+          - Blade rendering uses GLSL ES 3.00 and requires OpenGL ES 3.0 plus buffer read-mapping support. If a source vertex buffer is already mapped in an incompatible range or cannot be safely read, that draw is skipped rather than sending every terrain quad through the expensive GPU fallback. The log records this condition.
+          - The mod still adds blades during the game's existing terrain draw calls; it does not build a separate CPU-generated chunk mesh.
+          - Vanilla short/tall grass suppression remains the prior biome-tint shader heuristic; it is separate from the CPU grass-top prefilter.
+          - Host tests cannot predict POCO C3 FPS. Android NDK build, driver shader compilation and gameplay testing remain necessary. **40 FPS is the target, not a result claimed here.**
 
-          ## v1.0 visual changes
+          ## POCO C3 test checklist
 
-          - Reduced the per-block budget to 48 stable blade IDs so the field reads as overlapping leaves rather than a dense crosshatch.
-          - Four leaves in each tuft now share a dominant azimuth and fan around it; separate tufts retain independently randomized directions.
-          - Roots are closer within each tuft, and the centerline bend now uses a smoother cubic easing curve.
-          - Near leaves now use seven curved quad sections, medium five, far four.
-          - The offline preview was updated from the exact same root, orientation, height, width, and profile rules as the shader.
-
-          ## Compatibility and verification status
-
-          - Target ABI: `armeabi-v7a`; Android API 28+; target Bedrock line `1.26.62.*`.
-          - Blade shader uses GLSL ES 3.00 and requires an OpenGL ES 3.0-capable context plus the instancing/VAO entry points used by this renderer. **This is not an OpenGL ES 2.0 fallback.**
-          - The current implementation adds blade geometry during existing terrain draw calls; it does **not** implement a separate CPU-generated, cached chunk mesh system.
-          - `tools/render_preview.py` renders an offline VTK visualization that follows the procedural shader's blade distribution and dimensions. It is useful for visual inspection, but it is not Minecraft Bedrock rendering and cannot validate Android driver behavior.
-          - A successful native build, Android shader compilation on the POCO C3, in-game visual verification, and real device FPS measurement are still required. No claim is made that those tests have passed.
-
-          ## Preview
-
-          Run: `python tools/render_preview.py --out preview.png --blocks 16`.
-          Use `--azimuth 35` (or another angle) to inspect the same field from a different side.
-          Requires Python 3, NumPy and VTK 9.x.
-
-          The generated visual checkpoint is included at `preview/grassier-v1.0-preview.png`; the reference comparison is at `preview/reference-comparison.png`.
-
-
-          ## v1.1 stability changes
-
-          - Blade randomness is derived from transformed world-space block coordinates, never camera position or GL buffer object names.
-          - Indexed terrain ranges are validated per quad and split into contiguous source-vertex runs. A gap caused by a block edit or chunk remesh no longer rejects every other quad in the chunk.
-          - Cache entries are invalidated on vertex/index uploads, sub-updates, write mappings, deletion, buffer copies, and EGL context changes. Read-only mappings are reused without clearing the cache on every inspection.
-          - Any active element-buffer mapping (including a normal non-persistent map) is tracked by GL buffer object and reused by the index reader; it no longer attempts a second map on an already-mapped EBO. Read-only inspection maps do not invalidate their own cache result.
-          - DrawArrays, indexed, range, and instanced terrain entry points are intercepted with a recursion guard.
-          - The shader qualifier respects the selected instancing, billboard and seasons macros. Raw shader declarations inside inactive #ifdef branches no longer falsely reject the alpha-test grass pass.
-          - Vanilla grass removal remains biome-tint based. It can also suppress other cutout vegetation using the same tint; it is not a per-block-ID filter.
-          - Each generated leaf uses a smooth root-to-tip green gradient. Distance fade tapers blade height/width continuously instead of randomly deleting individual blades as the camera moves.
-
-          ## Remaining runtime verification
-
-          This package still requires a real GitHub Actions ARMv7 build and in-game validation on the target device. The alpha-test grass filter is based on the biome tint signature, not an authoritative block ID, so watch for collateral removal of other grass-tinted alpha-test plants. If any non-grass plant disappears, set the module off to restore the original pass.
+          1. Check `grass prefilter:` lines in `grassier-log.txt`; confirm nonzero grass runs and no repeated source-buffer map failures.
+          2. Confirm the log's blade count remains 48 and observe adaptive leaf detail.
+          3. Walk/rotate the camera and break individual grass blocks; other blocks in the chunk must remain.
+          4. Record FPS after 20 seconds and after the quality governor stabilizes.
           GG_EMBEDDED_FILE_02
           cat > 'stub/preloader_stub.cpp' <<'GG_EMBEDDED_FILE_03'
           // Link-time stand-in for the launcher's libpreloader.so. See CMakeLists.txt.
@@ -344,6 +322,7 @@ jobs:
           #include <fstream>
           #include <functional>
           #include <memory>
+          #include <limits>
           #include <mutex>
           #include <string>
           #include <string_view>
@@ -459,7 +438,7 @@ jobs:
           };
           std::mutex gPersistentEboMutex;
           std::unordered_map<GLuint, MappedEboRange> gPersistentEboMaps;
-          std::atomic<float> gQuality{1.0f};   // blade quality 0.3..1, adjusted at runtime to keep the frame rate up
+          std::atomic<float> gQuality{0.25f};   // adaptive leaf polygon detail; never changes the 48-blade count
           using EglGetCurrentContextFn = void *(*)();
           EglGetCurrentContextFn gEglGetCurrentContext = nullptr;
           void *gMainContext = nullptr;         // EGL context that presents frames (render thread only)
@@ -701,6 +680,7 @@ jobs:
           void copyBufferSubDataDetour(GLenum readTarget, GLenum writeTarget, intptr_t readOffset, intptr_t writeOffset, intptr_t size);
 
           void clearQuadRangeCache();
+          void invalidateBufferCache(GLuint buffer);
 
           using BufferDataFn = void (*)(GLenum, intptr_t, const void *, GLenum);
           using BufferSubDataFn = void (*)(GLenum, intptr_t, intptr_t, const void *);
@@ -733,18 +713,25 @@ jobs:
                   std::lock_guard<std::mutex> lock(gPersistentEboMutex);
                   gPersistentEboMaps.erase(static_cast<GLuint>(bound));
               }
-              if (isVertexIndexBufferTarget(target)) clearQuadRangeCache();
+              if (isVertexIndexBufferTarget(target) && bound > 0) invalidateBufferCache(static_cast<GLuint>(bound));
           }
           void bufferSubDataDetour(GLenum target, intptr_t offset, intptr_t size, const void *data) {
               NestGuard guard;
+              GLint bound = 0;
+              const GLenum binding = bindingEnumForTarget(target);
+              if (binding != 0 && gGetBufferBinding) gGetBufferBinding(binding, &bound);
               const auto orig = fn<BufferSubDataFn>(selectOrig(gEglBufferSubData, gOrigBufferSubData));
               if (orig) orig(target, offset, size, data);
-              if (isVertexIndexBufferTarget(target)) clearQuadRangeCache();
+              if (isVertexIndexBufferTarget(target) && bound > 0) invalidateBufferCache(static_cast<GLuint>(bound));
           }
           void *mapBufferRangeDetour(GLenum target, intptr_t offset, intptr_t length, GLbitfield access) {
               NestGuard guard;
               const auto orig = fn<MapBufferRangeFn>(selectOrig(gEglMapBufferRange, gOrigMapBufferRange));
-              if ((access & 0x0002u /*GL_MAP_WRITE_BIT*/) && isVertexIndexBufferTarget(target)) clearQuadRangeCache();
+              GLint boundBefore = 0;
+              const GLenum bindingBefore = bindingEnumForTarget(target);
+              if (bindingBefore != 0 && gGetBufferBinding) gGetBufferBinding(bindingBefore, &boundBefore);
+              if ((access & 0x0002u /*GL_MAP_WRITE_BIT*/) && isVertexIndexBufferTarget(target) && boundBefore > 0)
+                  invalidateBufferCache(static_cast<GLuint>(boundBefore));
               void *mapped = orig ? orig(target, offset, length, access) : nullptr;
               const GLenum binding = bindingEnumForTarget(target);
               if (mapped && binding != 0 && gGetBufferBinding) {
@@ -757,7 +744,8 @@ jobs:
                       std::lock_guard<std::mutex> lock(gPersistentEboMutex);
                       gPersistentEboMaps[static_cast<GLuint>(bound)] = MappedEboRange{offset, length, static_cast<const uint8_t *>(mapped), access};
                   }
-                  if (access & 0x0002u /*GL_MAP_WRITE_BIT*/) clearQuadRangeCache();
+                  if ((access & 0x0002u /*GL_MAP_WRITE_BIT*/) && isVertexIndexBufferTarget(target))
+                      invalidateBufferCache(static_cast<GLuint>(bound));
               }
               return mapped;
           }
@@ -779,7 +767,7 @@ jobs:
               }
               // A read-only map does not mutate indices; invalidating the cache here would
               // make our own read/inspect/unmap path evict its just-computed entry every draw.
-              if (wroteMappedData || (bound > 0 && !result)) clearQuadRangeCache();
+              if ((wroteMappedData || (bound > 0 && !result)) && bound > 0) invalidateBufferCache(static_cast<GLuint>(bound));
               return result;
           }
           void deleteBuffersDetour(GLsizei count, const GLuint *buffers) {
@@ -787,16 +775,21 @@ jobs:
               const auto orig = fn<DeleteBuffersFn>(selectOrig(gEglDeleteBuffers, gOrigDeleteBuffers));
               if (orig) orig(count, buffers);
               if (buffers && count > 0) {
-                  std::lock_guard<std::mutex> lock(gPersistentEboMutex);
-                  for (GLsizei i = 0; i < count; ++i) gPersistentEboMaps.erase(buffers[i]);
+                  {
+                      std::lock_guard<std::mutex> lock(gPersistentEboMutex);
+                      for (GLsizei i = 0; i < count; ++i) gPersistentEboMaps.erase(buffers[i]);
+                  }
+                  for (GLsizei i = 0; i < count; ++i) invalidateBufferCache(buffers[i]);
               }
-              clearQuadRangeCache();
           }
           void copyBufferSubDataDetour(GLenum readTarget, GLenum writeTarget, intptr_t readOffset, intptr_t writeOffset, intptr_t size) {
               NestGuard guard;
+              GLint bound = 0;
+              const GLenum binding = bindingEnumForTarget(writeTarget);
+              if (binding != 0 && gGetBufferBinding) gGetBufferBinding(binding, &bound);
               const auto orig = fn<CopyBufferSubDataFn>(selectOrig(gEglCopyBufferSubData, gOrigCopyBufferSubData));
               if (orig) orig(readTarget, writeTarget, readOffset, writeOffset, size);
-              if (isVertexIndexBufferTarget(writeTarget)) clearQuadRangeCache();
+              if (isVertexIndexBufferTarget(writeTarget) && bound > 0) invalidateBufferCache(static_cast<GLuint>(bound));
           }
 
           void *eglGetProcAddressDetour(const char *name) {
@@ -1302,12 +1295,11 @@ jobs:
               }
           }
 
-          // Read how the game configured one vertex attribute (works for glVertexAttribPointer and for the separate
-          // attribute-format / vertex-buffer binding API alike).
+          // Read the legacy glVertexAttribPointer state. Unsupported separate-binding/integer layouts fail closed.
           bool queryAttrib(GLint location, blade::SourceAttrib &out) {
               if (location < 0) return false;
               const GLuint idx = static_cast<GLuint>(location);
-              GLint enabled = 0, size = 0, stride = 0, type = 0, norm = 0, buffer = 0, integer = 0, rel = 0;
+              GLint enabled = 0, size = 0, stride = 0, type = 0, norm = 0, buffer = 0, integer = 0;
               gGetVertexAttribiv(idx, 0x8622, &enabled);
               gGetVertexAttribiv(idx, 0x8623, &size);
               gGetVertexAttribiv(idx, 0x8624, &stride);
@@ -1317,9 +1309,8 @@ jobs:
               gGetVertexAttribiv(idx, 0x88FD, &integer);
               void *ptr = nullptr;
               gGetVertexAttribPointerv(idx, 0x8645, &ptr);
-              drainGlErrors();
-              gGetVertexAttribiv(idx, 0x82D5, &rel); // VERTEX_ATTRIB_RELATIVE_OFFSET (GLES 3.1); harmless error otherwise
-              drainGlErrors();
+              // Do not probe GLES 3.1-only relative-offset enums or drain GL errors here.
+              // This runs on every terrain draw; glGetError can serialize the mobile driver.
               if (!enabled || integer || buffer == 0 || size <= 0) return false;
               const int tb = typeBytes(static_cast<GLenum>(type));
               if (tb == 0) return false;
@@ -1329,7 +1320,7 @@ jobs:
               out.normalized = norm != 0;
               out.stride = stride;
               out.buffer = static_cast<GLuint>(buffer);
-              out.offset = reinterpret_cast<uintptr_t>(ptr) + static_cast<uintptr_t>(rel);
+              out.offset = reinterpret_cast<uintptr_t>(ptr);
               return true;
           }
 
@@ -1342,19 +1333,26 @@ jobs:
           struct QuadRangeKey {
               GLuint elementBuffer = 0;
               GLuint positionBuffer = 0;
+              GLuint colorBuffer = 0;
               uintptr_t indexOffset = 0;
               uintptr_t positionOffset = 0;
+              uintptr_t colorOffset = 0;
               uint32_t indexCount = 0;
               GLsizei positionStride = 0;
+              GLsizei colorStride = 0;
               GLenum indexType = 0;
+              GLenum positionType = 0;
+              GLenum colorType = 0;
+              uint32_t attribFlags = 0;
               bool operator==(const QuadRangeKey &) const = default;
           };
           struct QuadRangeHash {
               size_t operator()(const QuadRangeKey &k) const noexcept {
                   size_t h = static_cast<size_t>(k.elementBuffer) * 0x9E3779B1u;
                   auto mix = [&h](uint64_t v) { h ^= static_cast<size_t>(v) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2); };
-                  mix(k.positionBuffer); mix(k.indexOffset); mix(k.positionOffset); mix(k.indexCount);
-                  mix(static_cast<uint32_t>(k.positionStride)); mix(k.indexType);
+                  mix(k.positionBuffer); mix(k.colorBuffer); mix(k.indexOffset); mix(k.positionOffset); mix(k.colorOffset);
+                  mix(k.indexCount); mix(static_cast<uint32_t>(k.positionStride)); mix(static_cast<uint32_t>(k.colorStride));
+                  mix(k.indexType); mix(k.positionType); mix(k.colorType); mix(k.attribFlags);
                   return h;
               }
           };
@@ -1373,7 +1371,201 @@ jobs:
               gQuadRangeCache.clear();
           }
 
-          bool resolveQuadRuns(GLenum type, GLsizei count, const void *indices, const blade::SourceAttrib &pos,
+          void invalidateBufferCache(GLuint buffer) {
+              if (buffer == 0) return;
+              gBufferMutationGeneration.fetch_add(1, std::memory_order_acq_rel);
+              std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
+              for (auto it = gQuadRangeCache.begin(); it != gQuadRangeCache.end();) {
+                  const QuadRangeKey &key = it->first;
+                  if (key.elementBuffer == buffer || key.positionBuffer == buffer || key.colorBuffer == buffer)
+                      it = gQuadRangeCache.erase(it);
+                  else
+                      ++it;
+              }
+          }
+
+          constexpr GLenum kArrayBufferTarget = 0x8892u;
+          constexpr GLenum kArrayBufferBindingEnum = 0x8894u;
+          constexpr GLbitfield kMapReadBit = 0x0001u;
+
+          // Read-only map helper. Reuses an application-owned mapping when it already covers
+          // [0, requiredBytes); otherwise maps once and restores GL_ARRAY_BUFFER_BINDING.
+          // It is deliberately used only on a cache miss, not every rendered frame.
+          class ScopedArrayBufferRead {
+          public:
+              ScopedArrayBufferRead() = default;
+              ScopedArrayBufferRead(const ScopedArrayBufferRead &) = delete;
+              ScopedArrayBufferRead &operator=(const ScopedArrayBufferRead &) = delete;
+              ~ScopedArrayBufferRead() { reset(); }
+
+              bool open(GLuint buffer, intptr_t requiredBytes) {
+                  reset();
+                  if (buffer == 0 || requiredBytes <= 0 || !gMapBufferRange || !gUnmapBuffer) return false;
+                  {
+                      std::lock_guard<std::mutex> lock(gPersistentEboMutex);
+                      auto it = gPersistentEboMaps.find(buffer);
+                      if (it != gPersistentEboMaps.end()) {
+                          const uintptr_t begin = static_cast<uintptr_t>(std::max<intptr_t>(0, it->second.offset));
+                          const uintptr_t length = static_cast<uintptr_t>(std::max<intptr_t>(0, it->second.length));
+                          const uintptr_t need = static_cast<uintptr_t>(requiredBytes);
+                          if (begin == 0 && need <= length && it->second.data) {
+                              mData = it->second.data;
+                              mBuffer = buffer;
+                              mValid = true;
+                              return true;
+                          }
+                          // Never attempt a second map while the application owns this buffer mapping.
+                          return false;
+                      }
+                  }
+                  if (!gBladeApi.getIntegerv || !gBladeApi.bindBuffer) return false;
+                  gBladeApi.getIntegerv(kArrayBufferBindingEnum, &mPreviousArrayBuffer);
+                  gBladeApi.bindBuffer(kArrayBufferTarget, buffer);
+                  mData = static_cast<const uint8_t *>(gMapBufferRange(kArrayBufferTarget, 0, requiredBytes, kMapReadBit));
+                  if (!mData) {
+                      gBladeApi.bindBuffer(kArrayBufferTarget, static_cast<GLuint>(mPreviousArrayBuffer));
+                      mPreviousArrayBuffer = 0;
+                      return false;
+                  }
+                  mBuffer = buffer;
+                  mMappedHere = true;
+                  mValid = true;
+                  return true;
+              }
+
+              const uint8_t *data() const { return mValid ? mData : nullptr; }
+
+              void reset() {
+                  if (mMappedHere) {
+                      // The mapping is associated with GL_ARRAY_BUFFER, so rebind its object before unmapping.
+                      gBladeApi.bindBuffer(kArrayBufferTarget, mBuffer);
+                      (void)gUnmapBuffer(kArrayBufferTarget);
+                      gBladeApi.bindBuffer(kArrayBufferTarget, static_cast<GLuint>(mPreviousArrayBuffer));
+                  }
+                  mData = nullptr;
+                  mBuffer = 0;
+                  mPreviousArrayBuffer = 0;
+                  mMappedHere = false;
+                  mValid = false;
+              }
+
+          private:
+              const uint8_t *mData = nullptr;
+              GLuint mBuffer = 0;
+              GLint mPreviousArrayBuffer = 0;
+              bool mMappedHere = false;
+              bool mValid = false;
+          };
+
+          float halfToFloat(uint16_t h) {
+              const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
+              const uint32_t exp = (h >> 10u) & 0x1Fu;
+              uint32_t mant = h & 0x03FFu;
+              uint32_t bits = 0;
+              if (exp == 0u) {
+                  if (mant == 0u) {
+                      bits = sign;
+                  } else {
+                      int32_t unbiased = -14;
+                      while ((mant & 0x0400u) == 0u) { mant <<= 1u; --unbiased; }
+                      mant &= 0x03FFu;
+                      bits = sign | (static_cast<uint32_t>(unbiased + 127) << 23u) | (mant << 13u);
+                  }
+              } else if (exp == 31u) {
+                  bits = sign | 0x7F800000u | (mant << 13u);
+              } else {
+                  bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+              }
+              float out = 0.0f;
+              std::memcpy(&out, &bits, sizeof(out));
+              return out;
+          }
+
+          bool attribValue(const uint8_t *buffer, const blade::SourceAttrib &a, uint32_t vertex, int component, float &out) {
+              const int bytes = typeBytes(a.type);
+              if (!buffer || bytes == 0 || component < 0 || component >= a.size || a.stride <= 0) return false;
+              const uint64_t address = static_cast<uint64_t>(a.offset) + static_cast<uint64_t>(vertex) * static_cast<uint64_t>(a.stride) +
+                                       static_cast<uint64_t>(component) * static_cast<uint64_t>(bytes);
+              if (address > static_cast<uint64_t>(std::numeric_limits<intptr_t>::max()) - static_cast<uint64_t>(bytes)) return false;
+              const uint8_t *ptr = buffer + static_cast<size_t>(address);
+              switch (a.type) {
+                  case 0x1400: { int8_t v; std::memcpy(&v, ptr, 1); out = a.normalized ? std::max(-1.0f, static_cast<float>(v) / 127.0f) : static_cast<float>(v); return true; }
+                  case 0x1401: { uint8_t v; std::memcpy(&v, ptr, 1); out = a.normalized ? static_cast<float>(v) / 255.0f : static_cast<float>(v); return true; }
+                  case 0x1402: { int16_t v; std::memcpy(&v, ptr, 2); out = a.normalized ? std::max(-1.0f, static_cast<float>(v) / 32767.0f) : static_cast<float>(v); return true; }
+                  case 0x1403: { uint16_t v; std::memcpy(&v, ptr, 2); out = a.normalized ? static_cast<float>(v) / 65535.0f : static_cast<float>(v); return true; }
+                  case 0x1404: { int32_t v; std::memcpy(&v, ptr, 4); out = a.normalized ? std::max(-1.0f, static_cast<float>(static_cast<double>(v) / 2147483647.0)) : static_cast<float>(v); return true; }
+                  case 0x1405: { uint32_t v; std::memcpy(&v, ptr, 4); out = a.normalized ? static_cast<float>(static_cast<double>(v) / 4294967295.0) : static_cast<float>(v); return true; }
+                  case 0x1406: { std::memcpy(&out, ptr, 4); return true; }
+                  case 0x140B: { uint16_t v; std::memcpy(&v, ptr, 2); out = halfToFloat(v); return true; }
+                  default: return false;
+              }
+          }
+
+          intptr_t requiredAttribBytes(const blade::SourceAttrib &a, uint32_t maxVertex) {
+              if (a.stride <= 0 || a.size <= 0) return 0;
+              const int bytes = typeBytes(a.type);
+              if (bytes <= 0) return 0;
+              const uint64_t end = static_cast<uint64_t>(a.offset) + static_cast<uint64_t>(maxVertex) * static_cast<uint64_t>(a.stride) +
+                                   static_cast<uint64_t>(a.size) * static_cast<uint64_t>(bytes);
+              if (end == 0 || end > static_cast<uint64_t>(std::numeric_limits<intptr_t>::max())) return 0;
+              return static_cast<intptr_t>(end);
+          }
+
+          bool isGrassTopQuad(const blade::SourceAttrib &pos, const blade::SourceAttrib &color,
+                              const uint8_t *posData, const uint8_t *colorData,
+                              uint32_t baseVertex, const uint32_t corners[4]) {
+              if (pos.size < 3 || color.size < 3) return false;
+              float biome[3]{};
+              for (int c = 0; c < 3; ++c)
+                  if (!attribValue(colorData, color, baseVertex, c, biome[c])) return false;
+              if (!(biome[1] > biome[2] * 1.12f && biome[1] > biome[0] * 0.80f && biome[1] > 0.12f)) return false;
+
+              float p[4][3]{};
+              float minX = std::numeric_limits<float>::max(), minZ = minX;
+              float maxX = -std::numeric_limits<float>::max(), maxZ = maxX;
+              for (int i = 0; i < 4; ++i) {
+                  for (int c = 0; c < 3; ++c)
+                      if (!attribValue(posData, pos, corners[i], c, p[i][c])) return false;
+                  minX = std::min(minX, p[i][0]); maxX = std::max(maxX, p[i][0]);
+                  minZ = std::min(minZ, p[i][2]); maxZ = std::max(maxZ, p[i][2]);
+              }
+              const float blockSize = maxX - minX;
+              if (!(blockSize > 0.02f)) return false;
+              const float y = p[0][1], tolerance = 0.004f * blockSize;
+              for (int i = 1; i < 4; ++i)
+                  if (std::abs(p[i][1] - y) > tolerance) return false;
+              return std::abs((maxZ - minZ) - blockSize) <= 0.03f * blockSize;
+          }
+
+          bool mapQuadAttributes(const blade::SourceAttrib &pos, const blade::SourceAttrib &color,
+                                 uint32_t maxVertex, ScopedArrayBufferRead &posMap,
+                                 ScopedArrayBufferRead &colorMap, const uint8_t *&posData,
+                                 const uint8_t *&colorData) {
+              const intptr_t posBytes = requiredAttribBytes(pos, maxVertex);
+              const intptr_t colorBytes = requiredAttribBytes(color, maxVertex);
+              if (posBytes <= 0 || colorBytes <= 0) return false;
+              if (pos.buffer == color.buffer) {
+                  const intptr_t needed = std::max(posBytes, colorBytes);
+                  if (!posMap.open(pos.buffer, needed)) return false;
+                  posData = colorData = posMap.data();
+                  return true;
+              }
+              if (!posMap.open(pos.buffer, posBytes) || !colorMap.open(color.buffer, colorBytes)) return false;
+              posData = posMap.data();
+              colorData = colorMap.data();
+              return posData && colorData;
+          }
+
+          QuadRangeKey makeQuadKey(GLuint ebo, uintptr_t indexOffset, uint32_t indexCount, GLenum indexType,
+                                   const blade::SourceAttrib &pos, const blade::SourceAttrib &color) {
+              const uint32_t flags = (pos.normalized ? 1u : 0u) | (color.normalized ? 2u : 0u) |
+                                     (static_cast<uint32_t>(pos.size) << 8u) | (static_cast<uint32_t>(color.size) << 16u);
+              return QuadRangeKey{ebo, pos.buffer, color.buffer, indexOffset, pos.offset, color.offset, indexCount,
+                                  pos.stride, color.stride, indexType, pos.type, color.type, flags};
+          }
+
+          bool resolveQuadRuns(GLenum type, GLsizei count, const void *indices,
+                               const blade::SourceAttrib &pos, const blade::SourceAttrib &color,
                                std::vector<QuadRun> &runs) {
               runs.clear();
               if (count < 6 || !gBladeApi.getIntegerv) return false;
@@ -1386,12 +1578,12 @@ jobs:
 
               const uintptr_t offset = reinterpret_cast<uintptr_t>(indices);
               const uintptr_t sampleBytes = static_cast<uintptr_t>(count) * indexBytes;
-              const QuadRangeKey key{static_cast<GLuint>(elementBuffer), pos.buffer, offset, pos.offset,
-                                     static_cast<uint32_t>(count), pos.stride, type};
+              const QuadRangeKey key = makeQuadKey(static_cast<GLuint>(elementBuffer), offset,
+                                                   static_cast<uint32_t>(count), type, pos, color);
               const uint64_t generation = gBufferMutationGeneration.load(std::memory_order_acquire);
 
               bool alreadyMapped = false;
-              const uint8_t *data = nullptr;
+              const uint8_t *indexData = nullptr;
               {
                   std::lock_guard<std::mutex> lock(gPersistentEboMutex);
                   auto it = gPersistentEboMaps.find(static_cast<GLuint>(elementBuffer));
@@ -1400,10 +1592,9 @@ jobs:
                       const uintptr_t mapBegin = static_cast<uintptr_t>(std::max<intptr_t>(0, mapping.offset));
                       const uintptr_t mapLength = static_cast<uintptr_t>(std::max<intptr_t>(0, mapping.length));
                       if (offset >= mapBegin && sampleBytes <= mapLength && offset - mapBegin <= mapLength - sampleBytes) {
-                          data = mapping.data + (offset - mapBegin);
+                          indexData = mapping.data + (offset - mapBegin);
                           alreadyMapped = true;
                       } else {
-                          // The element buffer is already mapped, but the requested range is outside that mapping.
                           return false;
                       }
                   }
@@ -1414,36 +1605,38 @@ jobs:
                   auto cached = gQuadRangeCache.find(key);
                   if (cached != gQuadRangeCache.end()) {
                       runs = cached->second.runs;
-                      return !runs.empty();
+                      return true; // cache empty results too: most opaque terrain draws are not grass
                   }
               }
 
-              bool mappedHere = false;
-              if (!data) {
+              bool eboMappedHere = false;
+              if (!indexData) {
                   if (!gMapBufferRange || !gUnmapBuffer) return false;
-                  data = static_cast<const uint8_t *>(gMapBufferRange(
+                  indexData = static_cast<const uint8_t *>(gMapBufferRange(
                       0x8893 /*GL_ELEMENT_ARRAY_BUFFER*/, static_cast<intptr_t>(offset), static_cast<intptr_t>(sampleBytes),
-                      0x0001 /*GL_MAP_READ_BIT*/));
-                  if (!data) return false;
-                  mappedHere = true;
+                      kMapReadBit));
+                  if (!indexData) return false;
+                  eboMappedHere = true;
               }
 
               auto readIndex = [&](uint32_t i) -> uint32_t {
                   if (indexBytes == 2u) {
                       uint16_t value = 0;
-                      std::memcpy(&value, data + static_cast<size_t>(i) * 2u, sizeof(value));
+                      std::memcpy(&value, indexData + static_cast<size_t>(i) * 2u, sizeof(value));
                       return value;
                   }
                   uint32_t value = 0;
-                  std::memcpy(&value, data + static_cast<size_t>(i) * 4u, sizeof(value));
+                  std::memcpy(&value, indexData + static_cast<size_t>(i) * 4u, sizeof(value));
                   return value;
               };
 
-              // A terrain draw may contain gaps after a block is removed or a chunk is remeshed.
-              // Validate each quad independently and split into contiguous VBO runs. One bad or
-              // non-adjacent quad must not suppress every other valid grass block in the chunk.
+              // Phase 1: validate triangle groups and retain only candidate quad bases.
+              // No blade shader is launched for invalid or unrelated terrain faces.
+              std::vector<uint32_t> candidates;
+              candidates.reserve(static_cast<size_t>(count) / 6u);
               const uint32_t sampleQuads = static_cast<uint32_t>(count) / 6u;
               uint32_t rejectedQuads = 0;
+              uint32_t maxVertex = 0;
               for (uint32_t q = 0; q < sampleQuads; ++q) {
                   uint32_t values[6];
                   uint32_t lo = UINT32_MAX, hi = 0;
@@ -1454,39 +1647,97 @@ jobs:
                   }
                   if (hi < lo || hi - lo != 3u || (lo & 3u) != 0u) { ++rejectedQuads; continue; }
                   uint32_t mask = 0;
-                  bool inRange = true;
                   for (uint32_t value : values) {
-                      if (value < lo || value > lo + 3u) { inRange = false; break; }
+                      if (value < lo || value > lo + 3u) { mask = 0; break; }
                       mask |= 1u << (value - lo);
                   }
-                  if (!inRange || mask != 0x0Fu) { ++rejectedQuads; continue; }
-
-                  const uint32_t startQuad = lo / 4u;
-                  if (!runs.empty() && runs.back().quadStart + runs.back().quadCount == startQuad) {
-                      ++runs.back().quadCount;
-                  } else {
-                      runs.push_back(QuadRun{startQuad, 1u});
+                  if (mask != 0x0Fu) { ++rejectedQuads; continue; }
+                  candidates.push_back(lo / 4u);
+                  maxVertex = std::max(maxVertex, lo + 3u);
+              }
+              if (eboMappedHere) {
+                  if (!gUnmapBuffer(0x8893 /*GL_ELEMENT_ARRAY_BUFFER*/)) {
+                      candidates.clear();
+                      return false;
                   }
               }
 
-              if (rejectedQuads != 0) {
-                  static std::atomic<uint32_t> reports{0};
-                  const uint32_t reportNo = reports.fetch_add(1, std::memory_order_relaxed);
-                  if (reportNo < 8) {
-                      char message[192];
-                      std::snprintf(message, sizeof(message),
-                                    "index scan: valid quad runs=%zu skipped quad groups=%u trailing indices=%u (count=%d)",
-                                    runs.size(), rejectedQuads, static_cast<unsigned>(count % 6), static_cast<int>(count));
-                      diag(message);
+              // Phase 2: CPU-filter top, green grass quads once per buffer generation.
+              // The renderer then submits exactly 48 blades only for those eligible blocks,
+              // rather than 48 blades for every opaque terrain face and killing them in the GPU.
+              if (!candidates.empty()) {
+                  ScopedArrayBufferRead posMap, colorMap;
+                  const uint8_t *posData = nullptr, *colorData = nullptr;
+                  if (!mapQuadAttributes(pos, color, maxVertex, posMap, colorMap, posData, colorData)) {
+                      static std::atomic<uint32_t> mapFailures{0};
+                      if (mapFailures.fetch_add(1, std::memory_order_relaxed) < 8)
+                          diag("grass CPU prefilter skipped: source vertex buffer could not be safely read-mapped");
+                      return false;
+                  }
+                  const uint32_t corners[4] = {0u, 1u, 2u, 3u};
+                  uint32_t rejectedByMaterial = 0;
+                  for (uint32_t quad : candidates) {
+                      const uint32_t base = quad * 4u;
+                      const uint32_t vertexCorners[4] = {base, base + corners[1], base + corners[2], base + corners[3]};
+                      if (!isGrassTopQuad(pos, color, posData, colorData, base, vertexCorners)) {
+                          ++rejectedByMaterial;
+                          continue;
+                      }
+                      if (!runs.empty() && runs.back().quadStart + runs.back().quadCount == quad) ++runs.back().quadCount;
+                      else runs.push_back(QuadRun{quad, 1u});
+                  }
+                  if (rejectedByMaterial != 0) {
+                      static std::atomic<uint32_t> reports{0};
+                      if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
+                          char message[160];
+                          std::snprintf(message, sizeof(message), "grass prefilter: %zu grass runs from %zu valid quad candidates",
+                                        runs.size(), candidates.size());
+                          diag(message);
+                      }
                   }
               }
-              bool unmapped = true;
-              if (mappedHere) unmapped = gUnmapBuffer(0x8893 /*GL_ELEMENT_ARRAY_BUFFER*/) != 0;
-              if (!unmapped || runs.empty()) {
-                  runs.clear();
-                  return false;
-              }
+
               if (!alreadyMapped && generation == gBufferMutationGeneration.load(std::memory_order_acquire)) {
+                  std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
+                  if (gQuadRangeCache.size() > 4096u) gQuadRangeCache.clear();
+                  gQuadRangeCache[key] = QuadRangeValue{runs};
+              }
+              return true;
+          }
+
+          bool resolveArrayGrassRuns(GLint firstVertex, GLsizei count,
+                                     const blade::SourceAttrib &pos, const blade::SourceAttrib &color,
+                                     std::vector<QuadRun> &runs) {
+              runs.clear();
+              if (firstVertex < 0 || count < 6) return false;
+              const uint32_t sampleQuads = static_cast<uint32_t>(count) / 6u;
+              const uint64_t lastVertex64 = static_cast<uint64_t>(firstVertex) +
+                                            static_cast<uint64_t>(sampleQuads - 1u) * 6u + 4u;
+              if (lastVertex64 > std::numeric_limits<uint32_t>::max()) return false;
+              const uint32_t maxVertex = static_cast<uint32_t>(lastVertex64);
+              const QuadRangeKey key = makeQuadKey(0u, static_cast<uintptr_t>(firstVertex),
+                                                   static_cast<uint32_t>(count), 0u, pos, color);
+              const uint64_t generation = gBufferMutationGeneration.load(std::memory_order_acquire);
+              {
+                  std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
+                  auto cached = gQuadRangeCache.find(key);
+                  if (cached != gQuadRangeCache.end()) {
+                      runs = cached->second.runs;
+                      return true;
+                  }
+              }
+
+              ScopedArrayBufferRead posMap, colorMap;
+              const uint8_t *posData = nullptr, *colorData = nullptr;
+              if (!mapQuadAttributes(pos, color, maxVertex, posMap, colorMap, posData, colorData)) return false;
+              for (uint32_t q = 0; q < sampleQuads; ++q) {
+                  const uint32_t base = static_cast<uint32_t>(firstVertex) + q * 6u;
+                  const uint32_t corners[4] = {base, base + 1u, base + 3u, base + 4u};
+                  if (!isGrassTopQuad(pos, color, posData, colorData, base, corners)) continue;
+                  if (!runs.empty() && runs.back().quadStart + runs.back().quadCount == q) ++runs.back().quadCount;
+                  else runs.push_back(QuadRun{q, 1u});
+              }
+              if (generation == gBufferMutationGeneration.load(std::memory_order_acquire)) {
                   std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
                   if (gQuadRangeCache.size() > 4096u) gQuadRangeCache.clear();
                   gQuadRangeCache[key] = QuadRangeValue{runs};
@@ -1515,9 +1766,6 @@ jobs:
               const float dz = model[14] + kHalfChunk - rec.cam[2];
               const float d2 = dx * dx + dy * dy + dz * dz;
               // Never draw with a program that is not the one the game has bound right now (stale record after a context change).
-              GLint boundProgram = 0;
-              gBladeApi.getIntegerv(0x8B8D, &boundProgram);
-              if (static_cast<GLuint>(boundProgram) != rec.id) return;
               const float dmin = std::max(0.0f, std::sqrt(d2) - 12.0f); // nearest part of this sub-chunk is up to ~12 blocks closer than its centre
               // Keep the blade set and tessellation fixed while walking. Camera-distance LOD was
               // changing the chosen roots/vertex topology and looked like random grass popping.
@@ -1548,23 +1796,29 @@ jobs:
               static thread_local std::vector<QuadRun> quadRuns;
               quadRuns.clear();
               if (arrays) {
-                  // DrawArrays terrain is a de-indexed triangle list: each quad is [0,1,2, 2,3,0].
-                  // Read its four unique corners at source vertices 0,1,3,4 of every six-vertex group.
+                  // De-indexed triangle list: each source quad is [0,1,2, 2,3,0].
+                  // CPU-filter the four unique corners once, then submit blade instances only for green top faces.
                   in.quadStart = 0;
                   in.vertexFirst = static_cast<uint32_t>(firstVertex);
                   in.vertexStep = 6;
                   in.cornerOffset[0] = 0; in.cornerOffset[1] = 1; in.cornerOffset[2] = 3; in.cornerOffset[3] = 4;
-                  quadRuns.push_back(QuadRun{0u, quads});
-              } else {
-                  if (!resolveQuadRuns(type, count, indices, in.pos, quadRuns)) {
+                  if (!resolveArrayGrassRuns(firstVertex, count, in.pos, in.color, quadRuns)) {
                       const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
-                      if (n < 8) diag("blade draw skipped: no valid four-vertex quads found in indexed range");
+                      if (n < 8) diag("blade draw skipped: DrawArrays source vertex buffers could not be safely prefiltered");
+                      return;
+                  }
+              } else {
+                  if (!resolveQuadRuns(type, count, indices, in.pos, in.color, quadRuns)) {
+                      const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
+                      if (n < 8) diag("blade draw skipped: source buffers could not be safely prefiltered");
                       return;
                   }
                   in.vertexFirst = 0;
                   in.vertexStep = 4;
                   in.cornerOffset[0] = 0; in.cornerOffset[1] = 1; in.cornerOffset[2] = 2; in.cornerOffset[3] = 3;
               }
+              if (quadRuns.empty()) return; // cached negative result: this terrain draw contains no mod-grass faces
+              in.restoreProgram = rec.id;
               in.model = model;
               in.view = rec.viewMat;
               in.proj = rec.proj;
@@ -1577,9 +1831,11 @@ jobs:
               in.lightmapUnit = rec.lightUnit;
               in.time = gTime.load(std::memory_order_relaxed);
               {
-                  // Stable geometry: no per-frame/per-distance root-count or topology changes.
+                  // NEVER reduce the number of blades: all 48 stable IDs are submitted at every quality level.
+                  // Only simplify each leaf polygon when the measured frame rate is low.
                   in.bladeCount = 48;
-                  in.vertsPerBlade = 33;
+                  const float quality = gQuality.load(std::memory_order_relaxed);
+                  in.vertsPerBlade = quality >= 0.88f ? 15 : (quality >= 0.55f ? 9 : 3);
                   in.fadeNear = fadeNear;
                   in.fadeFar = fadeFar;
               }
@@ -1600,21 +1856,22 @@ jobs:
                                 static_cast<unsigned long>(in.light.offset), model[12], model[13], model[14], rec.lightUnit);
                   diag(buf);
               }
+              static thread_local std::vector<blade::DrawInput> drawInputs;
+              drawInputs.clear();
+              if (drawInputs.capacity() < quadRuns.size()) drawInputs.reserve(quadRuns.size());
               uint32_t renderedQuads = 0;
-              uint32_t renderedRuns = 0;
               for (const QuadRun &run : quadRuns) {
                   if (run.quadCount == 0) continue;
-                  in.quadStart = run.quadStart;
-                  in.quadCount = run.quadCount;
-                  if (gBlade.draw(in)) {
-                      renderedQuads += run.quadCount;
-                      ++renderedRuns;
-                  }
+                  blade::DrawInput range = in;
+                  range.quadStart = run.quadStart;
+                  range.quadCount = run.quadCount;
+                  drawInputs.push_back(range);
+                  renderedQuads += run.quadCount;
               }
-              if (renderedRuns != 0) {
-                  gStats.bladeDraws.fetch_add(renderedRuns, std::memory_order_relaxed);
+              if (!drawInputs.empty() && gBlade.drawBatch(drawInputs.data(), drawInputs.size())) {
+                  gStats.bladeDraws.fetch_add(static_cast<uint32_t>(drawInputs.size()), std::memory_order_relaxed);
                   gStats.bladeQuads.fetch_add(renderedQuads, std::memory_order_relaxed);
-              } else {
+              } else if (!drawInputs.empty()) {
                   gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
               }
           }
@@ -1845,7 +2102,7 @@ jobs:
                              "#\n"
                              "# Blade height multiplier (0.2 - 1.4); default targets roughly 0.67-1.18 block blades.\n"
                              "height=1.05\n"
-                             "# 48/32/20 individual blades per block by distance; the FPS governor reduces vertex work.\n"
+                             "# 48 individual blades per block are ALWAYS retained. FPS governor changes leaf polygon detail only.\n"
                              "# Individual tapered 3D blades are used; flat-shell mode is disabled.\n"
                              "mode=blades\n"
                              "# Write shader-dump/ diagnostics (shader-index.txt, fallbacks.txt).\n"
@@ -2134,8 +2391,7 @@ jobs:
               gTime.store(static_cast<float>(std::fmod(seconds, 3600.0)), std::memory_order_relaxed);
               const uint32_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
               {
-                  // Quality governor: keep the game playable on weak GPUs by thinning the blades when the frame rate drops,
-                  // and bringing them back slowly when there is headroom.
+                  // Keep all 48 blade IDs. The governor changes leaf vertex detail only (15 / 9 / 3 verts per leaf).
                   static thread_local Clock::time_point windowStart{};
                   static thread_local uint32_t windowFrames = 0;
                   static thread_local int lowWindows = 0;
@@ -2151,9 +2407,9 @@ jobs:
                       const float before = q;
                       if (bladesActive && fps < 38.0) {
                           lowWindows = 0;
-                          q = std::max(0.25f, q * (fps < 22.0 ? 0.62f : (fps < 30.0 ? 0.76f : 0.88f)));
-                      } else if (fps > 43.0 && q < 1.0f) {
-                          if (++lowWindows >= 4) { lowWindows = 0; q = std::min(1.0f, q * 1.05f); }
+                          q = std::max(0.25f, q * (fps < 18.0 ? 0.45f : (fps < 28.0 ? 0.62f : 0.82f)));
+                      } else if (fps > 40.0 && q < 1.0f) {
+                          if (++lowWindows >= 2) { lowWindows = 0; q = std::min(1.0f, q + 0.08f); }
                       } else {
                           lowWindows = 0;
                       }
@@ -2708,7 +2964,7 @@ jobs:
                   highp float gg_g = gg_tint.g;
                   // Bedrock's grass tint is greener and less blue than the foliage tint used
                   // by ordinary tree leaves. This avoids blanket-discarding all alpha-test art.
-                  highp bool gg_grass_tint = gg_g > 0.12 && gg_g > gg_tint.r * 1.08 &&
+                  bool gg_grass_tint = gg_g > 0.12 && gg_g > gg_tint.r * 1.08 &&
                                               gg_tint.b > gg_g * 0.30 && gg_tint.b < gg_g * 0.68;
                   if (gg_grass_tint) discard;
               }
@@ -2960,6 +3216,7 @@ jobs:
 
           #include "../gl/GlTypes.h"
 
+          #include <cstddef>
           #include <cstdint>
           #include <string>
 
@@ -3019,6 +3276,7 @@ jobs:
               uint32_t vertexStep = 4;        // source vertices per quad: 4 indexed, 6 de-indexed triangles
               uint32_t cornerOffset[4] = {0, 1, 2, 3}; // corners within one source quad
               uint32_t quadCount = 0;
+              GLuint restoreProgram = 0;       // terrain program already bound by the game's draw call
               const float *model = nullptr;   // u_model[0], 16 floats
               const float *view = nullptr;    // u_view
               const float *proj = nullptr;    // u_proj
@@ -3030,8 +3288,8 @@ jobs:
               const float *fogColor = nullptr;    // vec4 FogColor
               int lightmapUnit = 1;               // texture unit the game bound the light map to
               float time = 0.0f;                  // seconds, for wind
-              int bladeCount = 64;                // individual blade ribbons per block (1..64, stable world-space placement)
-              int vertsPerBlade = 33;             // 33 = 5 curved sections + tip (near), 27/21/15 = lower LODs
+              int bladeCount = 48;                // fixed: performance governor NEVER lowers blade count
+              int vertsPerBlade = 3;              // 3 / 9 / 15 vertices per blade; adaptive geometry detail only
               float fadeNear = 5.0f;              // blades thin out from this distance (blocks) ...
               float fadeFar = 28.0f;              // ... and are gone at this one
               float heightScale = 1.05f;
@@ -3043,9 +3301,10 @@ jobs:
               // Compile and link the blade program. Needs a current GL context. On failure `error` holds the driver log.
               bool init(const GlApi &api, std::string &error);
               bool ready() const { return mProgram != 0; }
-              // Draw blades for one terrain draw call. Saves and restores every piece of GL state it touches.
-              // Returns false (and draws nothing) when the vertex layout is unusable.
+              // Draw one range or a batch of filtered ranges. GL state and uniforms are saved/uploaded once per batch.
+              // Returns false when no valid range can be submitted.
               bool draw(const DrawInput &in);
+              bool drawBatch(const DrawInput *inputs, std::size_t count);
               void shutdown();
 
               static const char *vertexSource();
@@ -3074,7 +3333,6 @@ jobs:
           constexpr GLenum kArrayBuffer = 0x8892;
           constexpr GLenum kArrayBufferBinding = 0x8894;
           constexpr GLenum kVertexArrayBinding = 0x85B5;
-          constexpr GLenum kCurrentProgram = 0x8B8D;
           constexpr GLenum kCullFace = 0x0B44;
           constexpr GLenum kNoError = 0;
 
@@ -3086,7 +3344,8 @@ jobs:
           precision highp float;
           precision highp int;
 
-          // One instance = one quad of the game's terrain mesh; its four corners arrive as four attributes.
+          // One instance remains one source terrain quad. Blade COUNT is fixed at 48;
+          // adaptive quality changes only the vertex count used to describe each leaf.
           layout(location = 0) in vec3 a_p0;
           layout(location = 1) in vec3 a_p1;
           layout(location = 2) in vec3 a_p2;
@@ -3103,35 +3362,23 @@ jobs:
           uniform vec4 u_viewPosTime;
           uniform vec4 u_fogAlpha;
           uniform vec4 u_fogColor;
-          uniform vec4 u_blade; // x = time, y = blades per block, z = height scale, w = vertices per blade (3..45)
+          uniform vec4 u_blade; // x=time, y=FIXED 48 blades, z=height, w=3/9/15 vertices per blade
           uniform vec4 u_lod;
+          uniform sampler2D s_LightMapTexture;
 
           out vec3 v_color;
           out float v_t;
           out float v_lit;
-          out vec2 v_lightUV;
+          out vec3 v_light;
           out vec4 v_fog;
 
-          // High-detail near LOD: seven connected quad sections plus a terminal tip (45 vertices).
-          const int kRowNear[45] = int[45](
-              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 6, 5, 6, 6, 6, 6, 7, 6, 7, 7, 7, 7, 8);
-          const float kSideNear[45] = float[45](
-              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
-          // Medium LOD: five connected quad sections plus a terminal tip (33 vertices).
-          const int kRowFull[33] = int[33](
-              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 6);
-          const float kSideFull[33] = float[33](
-              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
-          // Far LOD: four connected quad sections plus a terminal tip (27 vertices).
-          const int kRowMid[27] = int[27](
-              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5);
-          const float kSideMid[27] = float[27](
-              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
-          // Compatibility fallbacks retained for quality governor overrides.
+          // 15 vertices = five triangles forming a curved broad leaf.
           const int kRowSimple[15] = int[15](0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3);
           const float kSideSimple[15] = float[15](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          // 9 vertices = three triangles, preserving a broad middle and pointed tip.
           const int kRowPoint[9] = int[9](0, 0, 1, 0, 1, 1, 1, 1, 2);
           const float kSidePoint[9] = float[9](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          // 3 vertices = one broad triangular leaf, used only while frame time is high.
           const int kRowTiny[3] = int[3](0, 0, 2);
           const float kSideTiny[3] = float[3](-1.0, 1.0, 0.0);
 
@@ -3141,204 +3388,152 @@ jobs:
               return (w >> 22u) ^ w;
           }
           float rnd(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
-          float vnoise(vec2 p) {
-              vec2 i = floor(p);
-              vec2 f = fract(p);
-              f = f * f * (3.0 - 2.0 * f);
-              uint kx = uint(int(i.x));
-              uint kz = uint(int(i.y));
-              float a = rnd(pcg(kx + pcg(kz)));
-              float b = rnd(pcg(kx + 1u + pcg(kz)));
-              float c = rnd(pcg(kx + pcg(kz + 1u)));
-              float d = rnd(pcg(kx + 1u + pcg(kz + 1u)));
-              return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-          }
           void kill() {
               gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
               v_color = vec3(0.0);
               v_t = 0.0;
               v_lit = 1.0;
-              v_lightUV = vec2(0.0);
+              v_light = vec3(1.0);
               v_fog = vec4(0.0);
           }
 
           void main() {
-              // One independently oriented leaf per instance-vertex group.
-              // Near blades use seven curved quad sections plus a pointed tip; medium uses five;
-              // far uses three. Every blade has its own width, yaw, lean, height and wind phase.
-              int perBlade = u_blade.w > 40.0 ? 45 : (u_blade.w > 30.0 ? 33 : (u_blade.w > 24.0 ? 27 : (u_blade.w > 18.0 ? 21 : (u_blade.w > 12.0 ? 15 : (u_blade.w > 6.0 ? 9 : 3)))));
+              int perBlade = u_blade.w >= 15.0 ? 15 : (u_blade.w >= 9.0 ? 9 : 3);
               int b = gl_VertexID / perBlade;
               int vi = gl_VertexID - b * perBlade;
               if (float(b) >= u_blade.y) { kill(); return; }
 
-              // Only flat, square, one-block, grass-tinted faces carry blades (= tops of grass blocks).
+              // Reject non-top/non-grass quads before doing any procedural work.
               vec3 mn = min(min(a_p0, a_p1), min(a_p2, a_p3));
               vec3 mx = max(max(a_p0, a_p1), max(a_p2, a_p3));
               vec2 ext = mx.xz - mn.xz;
-              float s = ext.x; // local units per block (a full block face is s x s)
-              if (!(s > 0.02)) { kill(); return; }
+              float blockSize = ext.x;
+              if (!(blockSize > 0.02)) { kill(); return; }
               float y = a_p0.y;
-              float tol = 0.004 * s;
+              float tol = 0.004 * blockSize;
               if (abs(a_p1.y - y) > tol || abs(a_p2.y - y) > tol || abs(a_p3.y - y) > tol) { kill(); return; }
-              if (abs(ext.y - s) > 0.03 * s) { kill(); return; }
-              vec3 c = a_col.rgb;
-              if (!(c.g > c.b * 1.12 && c.g > c.r * 0.80 && c.g > 0.12)) { kill(); return; }
+              if (abs(ext.y - blockSize) > 0.03 * blockSize) { kill(); return; }
+              vec3 biome = a_col.rgb;
+              if (!(biome.g > biome.b * 1.12 && biome.g > biome.r * 0.80 && biome.g > 0.12)) { kill(); return; }
 
-              // Smooth, deterministic distance taper: never randomly remove blades as the
-              // camera moves. Every block keeps the same roots and orientation at every angle.
-              vec3 mnW = (u_model * vec4(mn, 1.0)).xyz;
-              float dq = length(u_viewPosTime.xyz - (mnW + vec3(0.5, 0.0, 0.5)));
-              float visibility = 1.0 - smoothstep(u_lod.x, u_lod.y, dq);
+              // Squared-distance LOD avoids a per-vertex square root. Blade count and IDs never change.
+              vec3 worldMin = (u_model * vec4(mn, 1.0)).xyz;
+              vec3 toCamera = u_viewPosTime.xyz - (worldMin + vec3(0.5, 0.0, 0.5));
+              float distanceSquared = dot(toCamera, toCamera);
+              float visibility = 1.0 - smoothstep(u_lod.x * u_lod.x, u_lod.y * u_lod.y, distanceSquared);
               if (visibility <= 0.002) { kill(); return; }
 
-              // Hash the block's transformed world position, never a buffer ID or camera position.
-              // VBO names can be recycled when a chunk is remeshed, while world block coordinates
-              // remain stable as the camera walks and rotates.
-              vec3 stableBlockPos = (u_model * vec4(mn, 1.0)).xyz;
-              ivec3 blockCell = ivec3(floor(stableBlockPos + vec3(0.5)));
-              uint h0 = pcg(pcg(uint(blockCell.x) + 1013904223u) ^
-                            pcg(uint(blockCell.z) + 2246822519u) ^ (uint(blockCell.y) * 374761393u));
-              uint hb = pcg(h0 + uint(b) * 2654435761u + 1u);
-              float r1 = rnd(hb);
-              float r2 = rnd(pcg(hb + 1u));
-              float r3 = rnd(pcg(hb + 2u));
-              float r4 = rnd(pcg(hb + 3u));
-              float r5 = rnd(pcg(hb + 4u));
-              float r6 = rnd(pcg(hb + 5u));
+              // Stable seed from world block coordinates only. No buffer IDs or camera-relative data.
+              ivec3 cell = ivec3(floor(worldMin + vec3(0.5)));
+              uint cellSeed = uint(cell.x) * 0x8DA6B343u ^ uint(cell.y) * 0xD8163841u ^ uint(cell.z) * 0xCB1AB31Fu;
+              uint blockSeed = pcg(cellSeed ^ 0x9E3779B9u);
+              uint bladeSeed = pcg(blockSeed + uint(b) * 2654435761u + 1u);
+              uint h1 = pcg(bladeSeed ^ 0xA511E9B3u);
+              uint h2 = pcg(bladeSeed ^ 0x63D83595u);
+              float r0 = rnd(bladeSeed);
+              float r1 = rnd(h1);
+              float r2 = rnd(h2);
+              float r3 = fract(r0 * 17.13 + r1 * 7.17);
+              float r4 = fract(r1 * 31.70 + r2 * 11.10);
+              float r5 = fract(r0 * 9.77 + r2 * 23.30);
 
-              // Sixteen deterministic clusters, four blades per cluster. Cluster centres are
-              // hash-scattered across the block (not arranged on a 4x4 lattice), while four
-              // nearby roots form a small tuft with a golden-angle spread.
-              int cluster = b / 4;
-              int member = b - cluster * 4;
-              uint hc = pcg(h0 + uint(cluster) * 0x9E3779B9u + 0x68BC21EBu);
-              float c0 = rnd(hc);
-              float c1 = rnd(pcg(hc + 1u));
-              vec2 clusterCenter = vec2(0.045 + 0.91 * c0, 0.045 + 0.91 * c1);
-              // Mild local clustering: roots are close, but do not collapse onto one point.
-              float microAngle = r5 * 6.2831853 + float(member) * 2.3999632;
-              float microRadius = 0.018 + 0.070 * r6;
-              vec2 inBlock = clusterCenter + vec2(cos(microAngle), sin(microAngle)) * microRadius;
-              inBlock = clamp(inBlock, vec2(0.018), vec2(0.982));
-              vec2 base2 = mn.xz + inBlock * s;
+              // 12 stable micro-clusters, four roots per cluster. Fixed member offsets avoid trigonometric root placement.
+              int cluster = b >> 2;
+              int member = b & 3;
+              uint clusterSeed = pcg(blockSeed ^ (uint(cluster) * 0x9E3779B9u) ^ 0x68BC21EBu);
+              float c0 = rnd(clusterSeed);
+              float c1 = rnd(pcg(clusterSeed + 0xB5297A4Du));
+              vec2 clusterCenter = vec2(0.035 + 0.93 * c0, 0.035 + 0.93 * c1);
+              vec2 clusterAxis = normalize(vec2(0.55 + (c0 - 0.5) * 0.55, 0.84 + (c1 - 0.5) * 0.45));
+              vec2 clusterSide = vec2(-clusterAxis.y, clusterAxis.x);
+              vec2 memberOffset = member == 0 ? vec2(-0.60, -0.35) :
+                                  member == 1 ? vec2( 0.55, -0.48) :
+                                  member == 2 ? vec2(-0.42,  0.60) : vec2(0.62, 0.50);
+              vec2 localOffset = (clusterAxis * memberOffset.x + clusterSide * memberOffset.y) * (0.018 + 0.025 * r5);
+              vec2 inBlock = clamp(clusterCenter + localOffset, vec2(0.018), vec2(0.982));
+              vec2 base2 = mn.xz + inBlock * blockSize;
               vec3 rootWorld = (u_model * vec4(base2.x, y, base2.y, 1.0)).xyz;
-              vec2 wxz = rootWorld.xz;
+              vec2 worldXZ = rootWorld.xz;
 
-              float clump = 0.92 + 0.16 * vnoise(wxz * 0.72 + 31.0);
-              float hB = (0.72 + 0.40 * r3) * clump * u_blade.z * mix(0.68, 1.0, visibility);
-              float wB = (0.050 + 0.030 * r4) * mix(0.62, 1.0, visibility);
-              float r7 = rnd(pcg(hb + 7u));
-              // Leaves in each tuft share a gentle field-wide growth direction, then fan
-              // around it. Tufts vary locally, but do not point radially in every direction.
-              vec2 fieldWind = normalize(vec2(0.86, 0.51) + vec2((r2 - 0.5) * 0.18, (r3 - 0.5) * 0.18));
-              float fieldAngle = atan(fieldWind.y, fieldWind.x);
-              float tuftAngle = fieldAngle + (rnd(pcg(hc + 2u)) - 0.5) * 0.95;
-              float ang = tuftAngle + 1.5708 + (float(member) - 1.5) * 0.34 + (r7 - 0.5) * 0.28;
-              vec2 side = vec2(cos(ang), sin(ang));
-              float leanAng = fieldAngle + (rnd(pcg(hc + 3u)) - 0.5) * 0.86 + (r6 - 0.5) * 0.34;
-              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.20 + 0.30 * r6) * hB);
-
-              float t = u_blade.x;
-              float ph = t * 1.7 + dot(wxz, vec2(0.45, 0.30));
-              float gust = 0.55 + 0.45 * sin(t * 0.45 + dot(wxz, vec2(0.06, 0.045)));
-              vec2 windDir = normalize(vec2(0.86, 0.51) + vec2((r2 - 0.5) * 0.70, (r3 - 0.5) * 0.70));
-              vec2 wind = windDir * (0.65 * sin(ph + r2 * 6.2831853) + 0.35 * sin(ph * 2.3 + wxz.x * 1.1)) * gust;
-              vec2 off = lean + wind * (0.22 * hB); // horizontal tip displacement in blocks
+              // All random choices are per blade, shared by its 3/9/15 vertices.
+              float height = (0.72 + 0.40 * r2) * (0.94 + 0.12 * r3) * u_blade.z * mix(0.68, 1.0, visibility);
+              float width = (0.064 + 0.026 * r4) * mix(0.62, 1.0, visibility);
+              vec2 growth = normalize(vec2(0.30 + (r1 - 0.5) * 0.46, 0.95 + (r2 - 0.5) * 0.34));
+              vec2 side = normalize(vec2(-growth.y, growth.x) + growth * ((float(member) - 1.5) * 0.12 + (r3 - 0.5) * 0.12));
+              vec2 lean = normalize(growth + side * ((r4 - 0.5) * 0.34)) * ((0.18 + 0.28 * r1) * height);
+              float phase = u_blade.x * 1.45 + r5 * 6.2831853 + dot(worldXZ, vec2(0.13, 0.17));
+              vec2 tipOffset = lean + growth * (sin(phase) * 0.12 * height); // one wind sine per output vertex
 
               int row;
-              float sd;
-              if (perBlade == 45) { row = kRowNear[vi]; sd = kSideNear[vi]; }
-              else if (perBlade == 33) { row = kRowFull[vi]; sd = kSideFull[vi]; }
-              else if (perBlade == 27) { row = kRowMid[vi]; sd = kSideMid[vi]; }
-              else if (perBlade == 21) { row = kRowMid[vi]; sd = kSideMid[vi]; }
-              else if (perBlade == 15) { row = kRowSimple[vi]; sd = kSideSimple[vi]; }
-              else if (perBlade == 9) { row = kRowPoint[vi]; sd = kSidePoint[vi]; }
-              else { row = kRowTiny[vi]; sd = kSideTiny[vi]; }
-              float tt;
-              float wr;
-              if (perBlade == 45) {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 0.12 : (row == 2 ? 0.26 : (row == 3 ? 0.42 : (row == 4 ? 0.60 : (row == 5 ? 0.76 : (row == 6 ? 0.88 : (row == 7 ? 0.96 : 1.0)))))));
-                  wr = row == 0 ? 0.48 : (row == 1 ? 0.70 : (row == 2 ? 0.88 : (row == 3 ? 1.0 : (row == 4 ? 0.98 : (row == 5 ? 0.82 : (row == 6 ? 0.58 : (row == 7 ? 0.24 : 0.0)))))));
-              } else if (perBlade == 33) {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 0.17 : (row == 2 ? 0.38 : (row == 3 ? 0.62 : (row == 4 ? 0.84 : (row == 5 ? 0.96 : 1.0)))));
-                  wr = row == 0 ? 0.52 : (row == 1 ? 0.82 : (row == 2 ? 1.0 : (row == 3 ? 0.92 : (row == 4 ? 0.62 : (row == 5 ? 0.22 : 0.0)))));
-              } else if (perBlade == 27 || perBlade == 21) {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 0.24 : (row == 2 ? 0.54 : (row == 3 ? 0.82 : (row == 4 ? 0.96 : 1.0))));
-                  wr = row == 0 ? 0.56 : (row == 1 ? 0.90 : (row == 2 ? 0.96 : (row == 3 ? 0.58 : (row == 4 ? 0.20 : 0.0))));
-              } else if (perBlade == 15) {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 0.36 : (row == 2 ? 0.76 : 1.0));
-                  wr = row == 0 ? 0.64 : (row == 1 ? 1.0 : (row == 2 ? 0.48 : 0.0));
+              float sideSign;
+              if (perBlade == 15) { row = kRowSimple[vi]; sideSign = kSideSimple[vi]; }
+              else if (perBlade == 9) { row = kRowPoint[vi]; sideSign = kSidePoint[vi]; }
+              else { row = kRowTiny[vi]; sideSign = kSideTiny[vi]; }
+
+              float t;
+              float widthAt;
+              if (perBlade == 15) {
+                  t = row == 0 ? 0.0 : (row == 1 ? 0.30 : (row == 2 ? 0.72 : 1.0));
+                  widthAt = row == 0 ? 0.60 : (row == 1 ? 1.0 : (row == 2 ? 0.48 : 0.0));
               } else if (perBlade == 9) {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 0.58 : 1.0);
-                  wr = row == 0 ? 0.72 : (row == 1 ? 0.48 : 0.0);
+                  t = row == 0 ? 0.0 : (row == 1 ? 0.58 : 1.0);
+                  widthAt = row == 0 ? 0.72 : (row == 1 ? 0.52 : 0.0);
               } else {
-                  tt = row == 0 ? 0.0 : (row == 1 ? 1.0 : 1.0);
-                  wr = row == 0 ? 0.72 : 0.0;
+                  t = row == 0 ? 0.0 : 1.0;
+                  widthAt = row == 0 ? 0.78 : 0.0;
               }
 
-              // A cross-plane arc bends each blade sideways, while the main lean bends it forward.
-              // These independent directions make the leaf visibly curved rather than a straight spike.
-              float lateralCurve = (r6 - 0.5) * 0.48 * hB * sin(tt * 3.14159265);
-              float twist = (r2 - 0.5) * 0.62 * tt;
-              vec2 sideAt = vec2(side.x * cos(twist) - side.y * sin(twist), side.x * sin(twist) + side.y * cos(twist));
-              float bendT = tt * tt * (3.0 - 2.0 * tt);
-              // Bend sideways across the blade plane as it rises to give the leaf a curved path.
-              vec2 hz = off * bendT + side * lateralCurve;
-              float hy = hB * (tt - 0.10 * tt * tt + 0.025 * sin(tt * 3.14159265));
-              vec2 sideXZ = sideAt * (sd * wr * wB * 0.5);
-              // Keep each blade as a single low-cost polygonal leaf; its world-stable yaw and
-              // independent curve create the volumetric field without camera-facing billboards.
-              vec3 P = vec3(base2.x + (hz.x + sideXZ.x) * s,
-                            y - 0.03 * s + hy * s,
-                            base2.y + (hz.y + sideXZ.y) * s);
+              float curve = (r3 - 0.5) * 0.34 * height * (4.0 * t * (1.0 - t));
+              float bend = t * t * (3.0 - 2.0 * t);
+              vec2 centerOffset = tipOffset * bend + side * curve;
+              float bladeY = height * (t - 0.08 * t * t);
+              vec2 bladeSide = side + growth * (0.07 * t);
+              vec2 sideOffset = bladeSide * (sideSign * widthAt * width * 0.5);
+              vec3 localPosition = vec3(base2.x + centerOffset.x + sideOffset.x,
+                                        y - 0.03 * blockSize + bladeY,
+                                        base2.y + centerOffset.y + sideOffset.y);
+              vec4 worldPosition = u_model * vec4(localPosition, 1.0);
 
-              vec4 wp = u_model * vec4(P, 1.0);
-              mat4 pm = u_proj;
-              pm[2].x += u_subPixel.x;
-              pm[2].y -= u_subPixel.y;
-              gl_Position = pm * (u_view * vec4(wp.xyz, 1.0));
+              mat4 projection = u_proj;
+              projection[2].x += u_subPixel.x;
+              projection[2].y -= u_subPixel.y;
+              gl_Position = projection * (u_view * worldPosition);
 
-              vec4 fc = mix(u_fogCtl, vec4(0.9900000095367431640625, 1.0, 100000.0, 100000.0), bvec4(u_meshCtx.x > 0.5));
-              float dist = length(u_viewPosTime.xyz - wp.xyz);
-              v_fog = vec4(u_fogColor.xyz, clamp((((dist / fc.z) + u_fogAlpha.x) - fc.x) / (fc.y - fc.x), 0.0, 1.0));
+              vec4 fogControl = mix(u_fogCtl, vec4(0.9900000095367431640625, 1.0, 100000.0, 100000.0), bvec4(u_meshCtx.x > 0.5));
+              float cameraDistance = length(u_viewPosTime.xyz - worldPosition.xyz);
+              v_fog = vec4(u_fogColor.xyz, clamp((((cameraDistance / fogControl.z) + u_fogAlpha.x) - fogControl.x) / (fogControl.y - fogControl.x), 0.0, 1.0));
 
-              uvec2 lu = uvec2(round(a_light * 65535.0));
-              v_lightUV = vec2(uvec2(lu.y >> 4u, lu.y) & uvec2(15u)) * 0.066666670143604278564453125;
+              // Move light-map sampling to the vertex stage: 3/9/15 samples per blade instead of one per covered fragment.
+              uvec2 packedLight = uvec2(round(a_light * 65535.0));
+              vec2 lightUV = vec2(uvec2(packedLight.y >> 4u, packedLight.y) & uvec2(15u)) * 0.066666670143604278564453125;
+              v_light = texture(s_LightMapTexture, lightUV).rgb;
 
-              // faux directional light on the blade's own normal gives every blade its own tone (reads as 3D)
-              vec3 tan3 = normalize(vec3(2.0 * off.x * tt, max(hB, 0.05) * (1.0 - 0.28 * tt), 2.0 * off.y * tt));
-              vec3 n = normalize(cross(vec3(side.x, 0.0, side.y), tan3));
-              float lit = 0.60 + 0.40 * abs(dot(n, normalize(vec3(0.35, 0.85, 0.40))));
-              float variation = 0.91 + 0.16 * r2;
-              vec3 meadowTint = vec3(0.48, 0.69, 0.53);
-              v_color = mix(c, meadowTint, 0.22) * 0.78 * variation;
-              v_lit = lit;
-              v_t = tt;
+              // Cheap directional leaf shading; no per-vertex cross products or extra normalizations.
+              float lighting = 0.80 + 0.20 * abs(dot(side, vec2(0.35, 0.93675)));
+              v_color = mix(biome, vec3(0.48, 0.69, 0.53), 0.22) * (0.90 + 0.18 * r1);
+              v_lit = lighting;
+              v_t = t;
           }
           )GLSL";
 
           const char *const kFsSrc = R"GLSL(#version 300 es
           precision highp float;
+          precision highp int;
           in vec3 v_color;
           in float v_t;
           in float v_lit;
-          in vec2 v_lightUV;
+          in vec3 v_light;
           in vec4 v_fog;
-          uniform sampler2D s_LightMapTexture;
           out vec4 o_color;
           void main() {
-              vec3 lm = texture(s_LightMapTexture, v_lightUV).rgb;
               float t = clamp(v_t, 0.0, 1.0);
               vec3 rootGreen = vec3(0.22, 0.43, 0.34);
               vec3 middleGreen = vec3(0.39, 0.67, 0.53);
               vec3 tipGreen = vec3(0.61, 0.78, 0.64);
               vec3 gradient = mix(rootGreen, middleGreen, smoothstep(0.0, 0.68, t));
               gradient = mix(gradient, tipGreen, smoothstep(0.66, 1.0, t));
-              // Preserve the block's biome tint subtly while keeping one smooth green gradient per leaf.
-              vec3 biomeModulation = mix(vec3(1.0), max(v_color, vec3(0.04)) * 1.12, 0.16);
-              float shade = mix(0.68, 1.08, smoothstep(0.0, 1.0, t)) * v_lit;
-              vec3 col = gradient * biomeModulation * lm * shade;
-              o_color = vec4(mix(col, v_fog.rgb, v_fog.a), 1.0);
+              vec3 color = gradient * v_color * v_light * v_lit;
+              o_color = vec4(mix(color, v_fog.rgb, v_fog.a), 1.0);
           }
           )GLSL";
 
@@ -3427,72 +3622,90 @@ jobs:
           }
 
           bool BladeRenderer::draw(const DrawInput &in) {
-              if (!mProgram || in.quadCount == 0) return false;
-              if (!in.model || !in.view || !in.proj || !in.subPixel || !in.fogCtl || !in.meshCtx || !in.viewPosTime || !in.fogAlpha || !in.fogColor) return false;
-              const SourceAttrib *attrs[3] = {&in.pos, &in.color, &in.light};
+              return drawBatch(&in, 1u);
+          }
+
+          bool BladeRenderer::drawBatch(const DrawInput *inputs, std::size_t inputCount) {
+              if (!mProgram || !inputs || inputCount == 0) return false;
+              const DrawInput &first = inputs[0];
+              if (!first.model || !first.view || !first.proj || !first.subPixel || !first.fogCtl || !first.meshCtx ||
+                  !first.viewPosTime || !first.fogAlpha || !first.fogColor) return false;
+              const SourceAttrib *attrs[3] = {&first.pos, &first.color, &first.light};
               for (const SourceAttrib *a : attrs)
                   if (a->stride <= 0 || a->buffer == 0 || a->size <= 0) return false;
-              const int blades = in.bladeCount < 1 ? 1 : (in.bladeCount > 64 ? 64 : in.bladeCount);
-              const int verts = in.vertsPerBlade >= 45 ? 45 : (in.vertsPerBlade >= 33 ? 33 : (in.vertsPerBlade >= 27 ? 27 : (in.vertsPerBlade >= 21 ? 21 : (in.vertsPerBlade >= 15 ? 15 : (in.vertsPerBlade >= 9 ? 9 : 3)))));
 
-              GLint prevVao = 0, prevProgram = 0, prevArray = 0;
+              const int blades = first.bladeCount < 1 ? 1 : (first.bladeCount > 64 ? 64 : first.bladeCount);
+              const int verts = first.vertsPerBlade >= 45 ? 45 : (first.vertsPerBlade >= 33 ? 33 : (first.vertsPerBlade >= 27 ? 27 : (first.vertsPerBlade >= 21 ? 21 : (first.vertsPerBlade >= 15 ? 15 : (first.vertsPerBlade >= 9 ? 9 : 3)))));
+
+              // Save GL state once for all filtered grass runs from this terrain draw.
+              GLint prevVao = 0, prevArray = 0;
               mApi.getIntegerv(kVertexArrayBinding, &prevVao);
-              mApi.getIntegerv(kCurrentProgram, &prevProgram);
               mApi.getIntegerv(kArrayBufferBinding, &prevArray);
               const bool cull = mApi.isEnabled(kCullFace) != 0;
 
               mApi.useProgram(mProgram);
-              if (in.frameId != mFrameUploaded) {
-                  mFrameUploaded = in.frameId;
-                  mApi.uniformMatrix4fv(mU[uView], 1, 0, in.view);
-                  mApi.uniformMatrix4fv(mU[uProj], 1, 0, in.proj);
-                  mApi.uniform4fv(mU[uSubPixel], 1, in.subPixel);
-                  mApi.uniform4fv(mU[uFogCtl], 1, in.fogCtl);
-                  mApi.uniform4fv(mU[uMeshCtx], 1, in.meshCtx);
-                  mApi.uniform4fv(mU[uViewPosTime], 1, in.viewPosTime);
-                  mApi.uniform4fv(mU[uFogAlpha], 1, in.fogAlpha);
-                  mApi.uniform4fv(mU[uFogColor], 1, in.fogColor);
-                  if (mU[uLightmap] >= 0) mApi.uniform1i(mU[uLightmap], in.lightmapUnit);
+              if (first.frameId != mFrameUploaded) {
+                  mFrameUploaded = first.frameId;
+                  mApi.uniformMatrix4fv(mU[uView], 1, 0, first.view);
+                  mApi.uniformMatrix4fv(mU[uProj], 1, 0, first.proj);
+                  mApi.uniform4fv(mU[uSubPixel], 1, first.subPixel);
+                  mApi.uniform4fv(mU[uFogCtl], 1, first.fogCtl);
+                  mApi.uniform4fv(mU[uMeshCtx], 1, first.meshCtx);
+                  mApi.uniform4fv(mU[uViewPosTime], 1, first.viewPosTime);
+                  mApi.uniform4fv(mU[uFogAlpha], 1, first.fogAlpha);
+                  mApi.uniform4fv(mU[uFogColor], 1, first.fogColor);
+                  if (mU[uLightmap] >= 0) mApi.uniform1i(mU[uLightmap], first.lightmapUnit);
               }
-              mApi.uniformMatrix4fv(mU[uModel], 1, 0, in.model);
-              const float bladeParams[4] = {in.time, static_cast<float>(blades), in.heightScale, static_cast<float>(verts)};
+              mApi.uniformMatrix4fv(mU[uModel], 1, 0, first.model);
+              const float bladeParams[4] = {first.time, static_cast<float>(blades), first.heightScale, static_cast<float>(verts)};
               mApi.uniform4fv(mU[uBlade], 1, bladeParams);
-              const float lodParams[4] = {in.fadeNear, in.fadeFar, 0.0f, 0.0f};
+              const float lodParams[4] = {first.fadeNear, first.fadeFar, 0.0f, 0.0f};
               if (mU[uLod] >= 0) mApi.uniform4fv(mU[uLod], 1, lodParams);
 
               mApi.bindVertexArray(mVao);
-              const uint32_t firstVertex = in.vertexFirst + in.quadStart * in.vertexStep;
-              const GLsizei posInstanceStride = in.pos.stride * static_cast<GLsizei>(in.vertexStep);
-              const GLsizei colorInstanceStride = in.color.stride * static_cast<GLsizei>(in.vertexStep);
-              const GLsizei lightInstanceStride = in.light.stride * static_cast<GLsizei>(in.vertexStep);
-              for (GLuint corner = 0; corner < 4; ++corner) {
-                  mApi.bindBuffer(kArrayBuffer, in.pos.buffer);
-                  mApi.vertexAttribPointer(corner, in.pos.size > 3 ? 3 : in.pos.size, in.pos.type, in.pos.normalized ? 1 : 0, posInstanceStride,
-                                           reinterpret_cast<const void *>(in.pos.offset + static_cast<uintptr_t>(firstVertex + in.cornerOffset[corner]) * in.pos.stride));
-                  mApi.enableVertexAttribArray(corner);
-                  mApi.vertexAttribDivisor(corner, 1);
-              }
-              mApi.bindBuffer(kArrayBuffer, in.color.buffer);
-              mApi.vertexAttribPointer(4, in.color.size > 4 ? 4 : in.color.size, in.color.type, in.color.normalized ? 1 : 0, colorInstanceStride,
-                                       reinterpret_cast<const void *>(in.color.offset + static_cast<uintptr_t>(firstVertex) * in.color.stride));
-              mApi.enableVertexAttribArray(4);
-              mApi.vertexAttribDivisor(4, 1);
-              mApi.bindBuffer(kArrayBuffer, in.light.buffer);
-              mApi.vertexAttribPointer(5, in.light.size > 2 ? 2 : in.light.size, in.light.type, in.light.normalized ? 1 : 0, lightInstanceStride,
-                                       reinterpret_cast<const void *>(in.light.offset + static_cast<uintptr_t>(firstVertex) * in.light.stride));
-              mApi.enableVertexAttribArray(5);
-              mApi.vertexAttribDivisor(5, 1);
-
               if (cull) mApi.disable(kCullFace);
-              mApi.drawArraysInstanced(kTriangles, 0, verts * blades, static_cast<GLsizei>(in.quadCount));
-              if (cull) mApi.enable(kCullFace);
 
+              bool rendered = false;
+              for (std::size_t i = 0; i < inputCount; ++i) {
+                  const DrawInput &in = inputs[i];
+                  if (in.quadCount == 0 || in.bladeCount != first.bladeCount || in.vertsPerBlade != first.vertsPerBlade ||
+                      in.pos.buffer != first.pos.buffer || in.color.buffer != first.color.buffer || in.light.buffer != first.light.buffer ||
+                      in.pos.stride != first.pos.stride || in.color.stride != first.color.stride || in.light.stride != first.light.stride) continue;
+
+                  const uint32_t firstVertex = in.vertexFirst + in.quadStart * in.vertexStep;
+                  const GLsizei posInstanceStride = in.pos.stride * static_cast<GLsizei>(in.vertexStep);
+                  const GLsizei colorInstanceStride = in.color.stride * static_cast<GLsizei>(in.vertexStep);
+                  const GLsizei lightInstanceStride = in.light.stride * static_cast<GLsizei>(in.vertexStep);
+
+                  mApi.bindBuffer(kArrayBuffer, in.pos.buffer);
+                  for (GLuint corner = 0; corner < 4; ++corner) {
+                      mApi.vertexAttribPointer(corner, in.pos.size > 3 ? 3 : in.pos.size, in.pos.type, in.pos.normalized ? 1 : 0, posInstanceStride,
+                                               reinterpret_cast<const void *>(in.pos.offset + static_cast<uintptr_t>(firstVertex + in.cornerOffset[corner]) * in.pos.stride));
+                      mApi.enableVertexAttribArray(corner);
+                      mApi.vertexAttribDivisor(corner, 1);
+                  }
+                  mApi.bindBuffer(kArrayBuffer, in.color.buffer);
+                  mApi.vertexAttribPointer(4, in.color.size > 4 ? 4 : in.color.size, in.color.type, in.color.normalized ? 1 : 0, colorInstanceStride,
+                                           reinterpret_cast<const void *>(in.color.offset + static_cast<uintptr_t>(firstVertex) * in.color.stride));
+                  mApi.enableVertexAttribArray(4);
+                  mApi.vertexAttribDivisor(4, 1);
+                  mApi.bindBuffer(kArrayBuffer, in.light.buffer);
+                  mApi.vertexAttribPointer(5, in.light.size > 2 ? 2 : in.light.size, in.light.type, in.light.normalized ? 1 : 0, lightInstanceStride,
+                                           reinterpret_cast<const void *>(in.light.offset + static_cast<uintptr_t>(firstVertex) * in.light.stride));
+                  mApi.enableVertexAttribArray(5);
+                  mApi.vertexAttribDivisor(5, 1);
+
+                  mApi.drawArraysInstanced(kTriangles, 0, verts * blades, static_cast<GLsizei>(in.quadCount));
+                  rendered = true;
+              }
+
+              if (cull) mApi.enable(kCullFace);
               mApi.bindVertexArray(static_cast<GLuint>(prevVao));
               mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(prevArray));
-              mApi.useProgram(static_cast<GLuint>(prevProgram));
-              while (mApi.getError() != kNoError) {
-              }
-              return true;
+              // Restore the terrain program once after all grass runs, not after each one.
+              mApi.useProgram(first.restoreProgram);
+              // Do not poll glGetError per chunk: on mobile drivers this can serialize CPU/GPU work.
+              return rendered;
           }
 
           } // namespace gg::blade
@@ -3608,6 +3821,8 @@ jobs:
                   if (std::string(c.file) == "alphatest_fs.frag") {
                       CHECK(patched.find("gg_hide_vanilla_grass") != std::string::npos, "alpha-test shader contains vanilla grass suppressor");
                       CHECK(patched.find("discard") != std::string::npos, "alpha-test grass suppressor discards matching vegetation");
+                  CHECK(patched.find("highp bool") == std::string::npos, "GLSL ES must not precision-qualify bool variables");
+                  CHECK(patched.find("bool gg_grass_tint") != std::string::npos, "grass tint predicate remains present");
                   }
               }
 
@@ -3734,19 +3949,19 @@ jobs:
           set -euo pipefail
 
           # Deterministic blade placement must use transformed block/world position, not GL object IDs.
-          grep -Fq 'stableBlockPos = (u_model * vec4(mn, 1.0)).xyz' src/blade/BladeRenderer.cpp
+          grep -Fq 'vec3 worldMin = (u_model * vec4(mn, 1.0)).xyz' src/blade/BladeRenderer.cpp
           ! grep -Eq 'u_chunkSeed|chunkSalt|positionBuffer.*seed|elementBuffer.*seed' src/blade/BladeRenderer.cpp
 
           # A block edit may create gaps in the index list; validate/split each quad instead of rejecting a whole draw.
           grep -Fq 'resolveQuadRuns' src/GrassierGrass.cpp
-          grep -Fq 'runs.push_back(QuadRun{startQuad, 1u})' src/GrassierGrass.cpp
+          grep -Fq 'runs.push_back(QuadRun{quad, 1u})' src/GrassierGrass.cpp
           grep -Fq 'for (const QuadRun &run : quadRuns)' src/GrassierGrass.cpp
 
           # Buffer writes/copies and persistent EBO mappings must invalidate or bypass stale range caches.
           grep -Fq 'glCopyBufferSubData' src/GrassierGrass.cpp
           grep -Fq 'gPersistentEboMaps' src/GrassierGrass.cpp
           grep -Fq 'bindingEnumForTarget' src/GrassierGrass.cpp
-          grep -Fq 'camera moves' src/blade/BladeRenderer.cpp
+          grep -Fq 'Stable seed from world block coordinates only' src/blade/BladeRenderer.cpp
           ! grep -Fq 'rnd(pcg(hb + 6u)) > keep' src/blade/BladeRenderer.cpp
           grep -Fq 'clearQuadRangeCache();' src/GrassierGrass.cpp
 
@@ -3754,17 +3969,47 @@ jobs:
           grep -Fq 'billboardOff = source.find("#define RENDER_AS_BILLBOARDS__OFF")' src/shader/ShaderPatcher.cpp
           grep -Fq 'raw AlphaTest vertex must qualify' tests/ShaderPatcherTest.cpp
           grep -Fq 'distanceFadedTransparentVertex' src/shader/ShaderPatcher.cpp
+          ! grep -Fq 'highp bool' src/shader/ShaderPatcher.cpp
+          grep -Fq 'bool gg_grass_tint' src/shader/ShaderPatcher.cpp
           grep -Fq 'transparent_vs.vert", true, false, "transparent"' tests/ShaderPatcherTest.cpp
 
           # Keep the per-leaf gradient explicit and continuous.
           grep -Fq 'smoothstep(0.0, 0.68, t)' src/blade/BladeRenderer.cpp
           grep -Fq 'smoothstep(0.66, 1.0, t)' src/blade/BladeRenderer.cpp
 
-          echo 'GLITCH REGRESSION CHECKS PASSED'
-
           # A partial trailing index group must not disable all complete quads in the same draw.
           ! grep -Fq 'count % 6 != 0' src/GrassierGrass.cpp
           grep -Fq 'static thread_local std::vector<QuadRun> quadRuns' src/GrassierGrass.cpp
+
+          # v1.3: preserve the full blade count while governor changes only vertices per blade.
+          grep -Fq 'in.bladeCount = 48;' src/GrassierGrass.cpp
+          grep -Fq 'in.vertsPerBlade = quality >= 0.88f ? 15 : (quality >= 0.55f ? 9 : 3);' src/GrassierGrass.cpp
+          grep -Fq 'std::atomic<float> gQuality{0.25f};' src/GrassierGrass.cpp
+          # Lightmap lookup must occur in the vertex shader, not per fragment.
+          grep -Fq 'v_light = texture(s_LightMapTexture, lightUV).rgb;' src/blade/BladeRenderer.cpp
+          ! grep -Fq 'texture(s_LightMapTexture, v_lightUV)' src/blade/BladeRenderer.cpp
+          # No per-chunk driver error polling or current-program query in draw().
+          grep -Fq 'Do not poll glGetError per chunk' src/blade/BladeRenderer.cpp
+          ! grep -Fq 'kCurrentProgram' src/blade/BladeRenderer.cpp
+
+          # v1.4 performance fix: CPU-prefilter only actual green top-grass quads before instancing.
+          grep -Fq 'isGrassTopQuad' src/GrassierGrass.cpp
+          grep -Fq 'mapQuadAttributes' src/GrassierGrass.cpp
+          grep -Fq 'return true; // cache empty results too: most opaque terrain draws are not grass' src/GrassierGrass.cpp
+          grep -Fq 'resolveArrayGrassRuns' src/GrassierGrass.cpp
+          grep -Fq 'if (quadRuns.empty()) return;' src/GrassierGrass.cpp
+          ! grep -Fq 'drainGlErrors();' <(sed -n '/bool queryAttrib(/,/^}/p' src/GrassierGrass.cpp)
+
+          # v1.4: only grass-top quads reach the 48-blade GPU pass.
+          grep -Fq 'isGrassTopQuad' src/GrassierGrass.cpp
+          grep -Fq 'mapQuadAttributes' src/GrassierGrass.cpp
+          grep -Fq 'resolveArrayGrassRuns' src/GrassierGrass.cpp
+          grep -Fq 'return true; // cache empty results too: most opaque terrain draws are not grass' src/GrassierGrass.cpp
+          grep -Fq 'if (quadRuns.empty()) return;' src/GrassierGrass.cpp
+          grep -Fq 'invalidateBufferCache(static_cast<GLuint>(bound))' src/GrassierGrass.cpp
+          ! grep -Fq 'drainGlErrors();' <(sed -n '/bool queryAttrib(/,/^}/p' src/GrassierGrass.cpp)
+
+          echo 'GLITCH AND PREFILTER REGRESSION CHECKS PASSED'
           GG_EMBEDDED_FILE_15
           cat > 'tools/render_preview.py' <<'GG_EMBEDDED_FILE_16'
           #!/usr/bin/env python3
@@ -4035,8 +4280,85 @@ jobs:
               args = parser.parse_args()
               render(args.out, args.blocks, args.seed, args.width, args.height, args.azimuth)
           GG_EMBEDDED_FILE_16
+          cat > 'tests/host_stubs/pl/Mod.hpp' <<'GG_EMBEDDED_FILE_17'
+          #pragma once
+          #include <filesystem>
+          #include <string>
+
+          namespace pl::log {
+          class Logger {
+          public:
+              template<class... Args> void info(const char *, Args&&...) {}
+              template<class... Args> void warn(const char *, Args&&...) {}
+              template<class... Args> void error(const char *, Args&&...) {}
+          };
+          }
+
+          namespace ll::mod {
+          class NativeMod {
+          public:
+              static NativeMod *current() { static NativeMod instance; return &instance; }
+              pl::log::Logger &getLogger() { static pl::log::Logger logger; return logger; }
+              std::filesystem::path getDataDir() const { return {}; }
+              std::filesystem::path getModDir() const { return {}; }
+              std::filesystem::path getConfigDir() const { return {}; }
+              std::string getVersion() const { return "host-syntax-check"; }
+              std::string getId() const { return "grassier_grass"; }
+          };
+          }
+          GG_EMBEDDED_FILE_17
+          cat > 'tests/host_stubs/pl/ModMenu.hpp' <<'GG_EMBEDDED_FILE_18'
+          #pragma once
+          #include <span>
+          #include <string>
+          #include <string_view>
+
+          namespace pl::modmenu {
+          enum class DrawCommandType { Text, Rect, Line, RectFilled, CircleFilled, TriangleFilled, Image };
+          struct DrawCommand {
+              DrawCommandType type{};
+              float x{}, y{}, w{}, h{}, x3{}, y3{};
+              unsigned color{};
+              float size{};
+              std::string text, fontId, imageId;
+          };
+          inline void submitDrawCommands(std::string_view, std::span<const DrawCommand>) {}
+          inline void unregisterModule(std::string_view) {}
+          class ModuleBuilder {
+          public:
+              ModuleBuilder(std::string, std::string) {}
+              ModuleBuilder &modId(std::string) { return *this; }
+              ModuleBuilder &description(std::string) { return *this; }
+              ModuleBuilder &defaultEnabled(bool) { return *this; }
+              template<class Callback> ModuleBuilder &onToggle(Callback&&) { return *this; }
+              bool registerModule() const { return true; }
+          };
+          }
+          GG_EMBEDDED_FILE_18
+          cat > 'tests/host_stubs/pl/memory/Hook.hpp' <<'GG_EMBEDDED_FILE_19'
+          #pragma once
+          namespace pl::memory {
+          class HookHandle {
+          public:
+              HookHandle() = default;
+              HookHandle(void *, void *, void **) : mInstalled(true) {}
+              HookHandle(const HookHandle &) = delete;
+              HookHandle &operator=(const HookHandle &) = delete;
+              HookHandle(HookHandle &&other) noexcept : mInstalled(other.mInstalled) { other.mInstalled = false; }
+              HookHandle &operator=(HookHandle &&other) noexcept {
+                  if (this != &other) { mInstalled = other.mInstalled; other.mInstalled = false; }
+                  return *this;
+              }
+              bool installed() const { return mInstalled; }
+              void reset() { mInstalled = false; }
+          private:
+              bool mInstalled = false;
+          };
+          }
+          GG_EMBEDDED_FILE_19
+
           chmod +x tests/resolve_variants.sh tests/glitch_regression.sh
-          echo "Embedded Grassier Grass v1.1 stability-fix source files: 17"
+          echo "Embedded Grassier Grass v1.4 source files: 20"
 
       - name: Install Android SDK command-line tools
         uses: android-actions/setup-android@v4
@@ -4093,15 +4415,23 @@ jobs:
           grep -q "ALL CHECKS PASSED" build/patcher_test.log
           for f in build/patched/*.patched.vert; do glslangValidator -S vert "$f"; done
           for f in build/patched/*.patched.frag; do glslangValidator -S frag "$f"; done
+          ! grep -Fq 'highp bool' build/patched/alphatest_fs.frag.patched.frag
+          g++ -std=c++20 -O1 -Wall -Wextra -Itests/host_stubs -Isrc -fsyntax-only src/GrassierGrass.cpp
+          grep -Fq 'in.bladeCount = 48;' src/GrassierGrass.cpp
+          grep -Fq 'isGrassTopQuad' src/GrassierGrass.cpp
+          grep -Fq 'mapQuadAttributes' src/GrassierGrass.cpp
+          grep -Fq 'resolveArrayGrassRuns' src/GrassierGrass.cpp
           g++ -std=c++20 -O1 -Wall -Wextra -Isrc tests/BladeShaderDump.cpp src/blade/BladeRenderer.cpp -o build/blade_shader_dump
           build/blade_shader_dump build/blade.vert build/blade.frag
           glslangValidator -S vert build/blade.vert
           glslangValidator -S frag build/blade.frag
-          grep -q "stableBlockPos" build/blade.vert
-          grep -q "float visibility = 1.0 - smoothstep" build/blade.vert
+          grep -q "worldMin = (u_model \* vec4(mn, 1.0)).xyz" build/blade.vert
+          grep -q "float visibility = 1.0 - smoothstep(u_lod.x \* u_lod.x, u_lod.y \* u_lod.y, distanceSquared)" build/blade.vert
           grep -q "smoothstep(0.0, 0.68, t)" build/blade.frag
+          grep -Fq 'in.bladeCount = 48;' src/GrassierGrass.cpp
+          grep -Fq 'in.vertsPerBlade = quality >= 0.88f ? 15 : (quality >= 0.55f ? 9 : 3);' src/GrassierGrass.cpp
           tests/glitch_regression.sh
-          echo "HOST SHADER AND STABILITY TESTS PASSED" | tee build/host-tests-passed.txt
+          echo "HOST SHADER, CPU PREFILTER, AND STABILITY TESTS PASSED" | tee build/host-tests-passed.txt
 
       - name: Build ARMv7 native mod and .levipack
         shell: bash
@@ -4146,7 +4476,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: grassier-grass-v1.1.0-armv7-stability-fix
+          name: grassier-grass-v1.4-cpu-grass-prefilter
           path: |
             build/android/*.levipack
             build/patcher_test.log
@@ -4160,16 +4490,16 @@ jobs:
         if: ${{ inputs.release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: grassier-grass-v1.1.0-${{ github.run_number }}
-          name: Grassier Grass v1.1.0 - Stability Fix (ARMv7)
+          tag_name: grassier-grass-v1.4-${{ github.run_number }}
+          name: Grassier Grass v1.4 - CPU Grass Prefilter (48 blades fixed)
           generate_release_notes: false
           body: |
-            Grassier Grass v1.1.0 stability-first build for LeviLauncher ARMv7.
+            Grassier Grass v1.4 performance revision for LeviLauncher ARMv7. The renderer always retains 48 blades per eligible block; adaptive quality changes only per-leaf polygon detail.
 
-            Includes deterministic world-space blade placement, per-quad index-range splitting,
-            mapped EBO reuse, write-aware cache invalidation, and corrected shader macro selection
-            for the vanilla alpha-test grass suppression pass.
+            Includes CPU-side filtering of green flat grass-top quads with per-buffer invalidation and cached negative results.
+            Only eligible grass blocks receive the blade pass; all 48 blades per eligible block are retained.
+            Adaptive quality changes leaf polygon detail only. Light-map sampling and driver synchronization costs are reduced.
 
-            Host shader/stability tests and ARMv7 package verification ran in this workflow.
+            Host shader/performance-structure tests and ARMv7 package verification ran in this workflow.
             Actual Minecraft in-game rendering and POCO C3 FPS still require device testing.
           files: ${{ env.PACKAGE_PATH }}
