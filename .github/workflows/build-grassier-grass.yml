@@ -1,8 +1,8 @@
-name: Build Grassier Grass 0.7 (Reference-Density Individual 3D)
+name: Build Grassier Grass 0.9 (Reference Meadow Geometry)
 
 # SINGLE-FILE PROJECT: this one workflow contains the whole mod (C++ source, CMake, tests and offline preview).
 # Put it at .github/workflows/build-grassier-grass.yml in an empty repo, then:
-#   Actions -> Build Grassier Grass 0.7 (Reference-Density Individual 3D) -> Run workflow.
+#   Actions -> Build Grassier Grass 0.9 (Reference Meadow Geometry) -> Run workflow.
 # When it is green, open Releases and download the .levipack file, then import it in LeviLauncher.
 
 on:
@@ -59,7 +59,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "0.7.0-reference-density-3d")
+          set(MOD_VERSION "0.9.0-reference-meadow")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
           
@@ -1267,12 +1267,12 @@ jobs:
               in.lightmapUnit = rec.lightUnit;
               in.time = gTime.load(std::memory_order_relaxed);
               {
-                  // Dense reference-style field: 64/40/24 individually oriented blades per block.
-                  // Each four-blade micro-cluster shares a local root region but keeps independent yaw/height.
-                  // Near uses three curved sections; mid uses two; far collapses to a tapered triangle.
-                  const int maxBlades = dmin < 10.0f ? 64 : (dmin < 18.0f ? 40 : 24);
+                  // Reference-match meadow: 48/32/20 blades per eligible top face. Tuft members
+                  // share a growth direction with a small fan, which avoids the v0.8 crosshatch.
+                  // Close leaves use seven curved quad sections; medium uses five; far uses four.
+                  const int maxBlades = dmin < 10.0f ? 48 : (dmin < 18.0f ? 32 : 20);
                   in.bladeCount = std::clamp(static_cast<int>(std::ceil(maxBlades * quality)), 1, maxBlades);
-                  in.vertsPerBlade = (dmin < 10.0f && quality >= 0.78f) ? 15 : ((dmin < 18.0f) ? 9 : 3);
+                  in.vertsPerBlade = (dmin < 10.0f && quality >= 0.72f) ? 45 : ((dmin < 18.0f) ? 33 : 27);
                   in.fadeNear = fadeNear;
                   in.fadeFar = fadeFar;
               }
@@ -1495,7 +1495,7 @@ jobs:
                              "#\n"
                              "# Blade height multiplier (0.2 - 1.4); default targets roughly 0.67-1.18 block blades.\n"
                              "height=1.05\n"
-                             "# 64/40/24 individual blades per block by distance; the FPS governor reduces vertex work.\n"
+                             "# 48/32/20 individual blades per block by distance; the FPS governor reduces vertex work.\n"
                              "# Individual tapered 3D blades are used; flat-shell mode is disabled.\n"
                              "mode=blades\n"
                              "# Write shader-dump/ diagnostics (shader-index.txt, fallbacks.txt).\n"
@@ -2603,7 +2603,7 @@ jobs:
               int lightmapUnit = 1;               // texture unit the game bound the light map to
               float time = 0.0f;                  // seconds, for wind
               int bladeCount = 64;                // individual blade ribbons per block (1..64, stable world-space placement)
-              int vertsPerBlade = 15;             // 15 = 3-section blade (near), 9 = 2-section (mid), 3 = triangle (far)
+              int vertsPerBlade = 33;             // 33 = 5 curved sections + tip (near), 27/21/15 = lower LODs
               float fadeNear = 5.0f;              // blades thin out from this distance (blocks) ...
               float fadeFar = 28.0f;              // ... and are gone at this one
               float heightScale = 1.05f;
@@ -2676,7 +2676,7 @@ jobs:
           uniform vec4 u_viewPosTime;
           uniform vec4 u_fogAlpha;
           uniform vec4 u_fogColor;
-          uniform vec4 u_blade; // x = time, y = individual blades per block, z = height scale, w = vertices per blade (3, 9 or 15)
+          uniform vec4 u_blade; // x = time, y = blades per block, z = height scale, w = vertices per blade (3..45)
           uniform vec4 u_lod;   // x = fade start distance, y = fade end distance
           
           out vec3 v_color;
@@ -2685,13 +2685,28 @@ jobs:
           out vec2 v_lightUV;
           out vec4 v_fog;
           
-          // 15 vertices = three connected blade sections (two quad sections plus a tapered tip).
-          const int kRowFull[15] = int[15](0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3);
-          const float kSideFull[15] = float[15](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
-          const int kRowMid[9] = int[9](0, 0, 1, 0, 1, 1, 1, 1, 2);
-          const float kSideMid[9] = float[9](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
-          const int kRowSimple[3] = int[3](0, 0, 2);
-          const float kSideSimple[3] = float[3](-1.0, 1.0, 0.0);
+          // High-detail near LOD: seven connected quad sections plus a terminal tip (45 vertices).
+          const int kRowNear[45] = int[45](
+              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 6, 5, 6, 6, 6, 6, 7, 6, 7, 7, 7, 7, 8);
+          const float kSideNear[45] = float[45](
+              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          // Medium LOD: five connected quad sections plus a terminal tip (33 vertices).
+          const int kRowFull[33] = int[33](
+              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5, 4, 5, 5, 5, 5, 6);
+          const float kSideFull[33] = float[33](
+              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          // Far LOD: four connected quad sections plus a terminal tip (27 vertices).
+          const int kRowMid[27] = int[27](
+              0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3, 2, 3, 3, 3, 3, 4, 3, 4, 4, 4, 4, 5);
+          const float kSideMid[27] = float[27](
+              -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          // Compatibility fallbacks retained for quality governor overrides.
+          const int kRowSimple[15] = int[15](0, 0, 1, 0, 1, 1, 1, 1, 2, 1, 2, 2, 2, 2, 3);
+          const float kSideSimple[15] = float[15](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          const int kRowPoint[9] = int[9](0, 0, 1, 0, 1, 1, 1, 1, 2);
+          const float kSidePoint[9] = float[9](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          const int kRowTiny[3] = int[3](0, 0, 2);
+          const float kSideTiny[3] = float[3](-1.0, 1.0, 0.0);
           
           uint pcg(uint v) {
               uint s = v * 747796405u + 2891336453u;
@@ -2721,10 +2736,10 @@ jobs:
           }
           
           void main() {
-              // One independently oriented tapered blade per instance-vertex group.
-              // Near blades use three curved sections (5 triangles); mid blades use two sections;
-              // distant blades collapse to one tapered triangle. Each blade has its own yaw.
-              int perBlade = u_blade.w > 12.0 ? 15 : (u_blade.w > 6.0 ? 9 : 3);
+              // One independently oriented leaf per instance-vertex group.
+              // Near blades use seven curved quad sections plus a pointed tip; medium uses five;
+              // far uses three. Every blade has its own width, yaw, lean, height and wind phase.
+              int perBlade = u_blade.w > 40.0 ? 45 : (u_blade.w > 30.0 ? 33 : (u_blade.w > 24.0 ? 27 : (u_blade.w > 18.0 ? 21 : (u_blade.w > 12.0 ? 15 : (u_blade.w > 6.0 ? 9 : 3)))));
               int b = gl_VertexID / perBlade;
               int vi = gl_VertexID - b * perBlade;
               if (float(b) >= u_blade.y) { kill(); return; }
@@ -2760,58 +2775,92 @@ jobs:
               float r5 = rnd(pcg(hb + 4u));
               float r6 = rnd(pcg(hb + 5u));
           
-              // 16 stable micro-clusters per block, each holding four individually varied blades.
-              // This creates natural little tufts without a regular grass-row pattern.
+              // Sixteen deterministic clusters, four blades per cluster. Cluster centres are
+              // hash-scattered across the block (not arranged on a 4x4 lattice), while four
+              // nearby roots form a small tuft with a golden-angle spread.
               int cluster = b / 4;
               int member = b - cluster * 4;
-              int cellOffset = int(floor(rnd(pcg(h0 + 17u)) * 16.0));
-              int cell = (cluster * 5 + cellOffset) % 16; // 5 is coprime with 16
-              int cx = cell % 4;
-              int cz = cell / 4;
-              vec2 cellXY = vec2(float(cx), float(cz));
-              float clusterJitX = rnd(pcg(h0 + uint(cluster) * 37u + 19u));
-              float clusterJitZ = rnd(pcg(h0 + uint(cluster) * 53u + 23u));
-              vec2 clusterJit = vec2(0.10 + 0.80 * clusterJitX, 0.10 + 0.80 * clusterJitZ);
-              vec2 inBlock = (cellXY + clusterJit) / 4.0;
-              float microAngle = float(member) * 1.5707963 + r5 * 1.4;
-              float microRadius = 0.014 + 0.036 * r6;
-              inBlock += vec2(cos(microAngle), sin(microAngle)) * microRadius;
-              inBlock = clamp(inBlock, vec2(0.02), vec2(0.98));
+              uint hc = pcg(h0 + uint(cluster) * 0x9E3779B9u + 0x68BC21EBu);
+              float c0 = rnd(hc);
+              float c1 = rnd(pcg(hc + 1u));
+              vec2 clusterCenter = vec2(0.045 + 0.91 * c0, 0.045 + 0.91 * c1);
+              // Mild local clustering: roots are close, but do not collapse onto one point.
+              float microAngle = r5 * 6.2831853 + float(member) * 2.3999632;
+              float microRadius = 0.018 + 0.070 * r6;
+              vec2 inBlock = clusterCenter + vec2(cos(microAngle), sin(microAngle)) * microRadius;
+              inBlock = clamp(inBlock, vec2(0.018), vec2(0.982));
               vec2 base2 = mn.xz + inBlock * s;
               vec2 wxz = mnW.xz + inBlock;
           
               float clump = 0.92 + 0.16 * vnoise(wxz * 0.72 + 31.0);
               // World-stable stochastic LOD: remove a complete blade at once, never scale its geometry.
               if (rnd(pcg(hb + 6u)) > keep) { kill(); return; }
-              float hB = (0.70 + 0.32 * r3) * clump * u_blade.z;               // about 0.63..1.12 blocks at default height
-              float wB = 0.025 + 0.015 * r4;                                   // fine, narrow grass blade
-              float ang = r5 * 6.2831853;                                      // every blade gets its own plane
+              float hB = (0.72 + 0.40 * r3) * clump * u_blade.z;               // roughly 0.76..1.20 blocks at default height
+              float wB = 0.050 + 0.030 * r4;                                   // broad natural leaf surface (about 1.8x v0.7 average)
+              float r7 = rnd(pcg(hb + 7u));
+              // Leaves in each tuft share a gentle field-wide growth direction, then fan
+              // around it. Tufts vary locally, but do not point radially in every direction.
+              vec2 fieldWind = normalize(vec2(0.86, 0.51) + vec2((r2 - 0.5) * 0.18, (r3 - 0.5) * 0.18));
+              float fieldAngle = atan(fieldWind.y, fieldWind.x);
+              float tuftAngle = fieldAngle + (rnd(pcg(hc + 2u)) - 0.5) * 0.95;
+              float ang = tuftAngle + 1.5708 + (float(member) - 1.5) * 0.34 + (r7 - 0.5) * 0.28;
               vec2 side = vec2(cos(ang), sin(ang));
-              float leanAng = ang + (r1 > 0.5 ? 1.5708 : -1.5708) + (r6 - 0.5) * 1.25;
-              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.24 + 0.28 * r6) * hB);
+              float leanAng = fieldAngle + (rnd(pcg(hc + 3u)) - 0.5) * 0.86 + (r6 - 0.5) * 0.34;
+              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.20 + 0.30 * r6) * hB);
           
               float t = u_blade.x;
               float ph = t * 1.7 + dot(wxz, vec2(0.45, 0.30));
               float gust = 0.55 + 0.45 * sin(t * 0.45 + dot(wxz, vec2(0.06, 0.045)));
-              vec2 wind = vec2(0.86, 0.51) * (0.65 * sin(ph) + 0.35 * sin(ph * 2.3 + wxz.x * 1.1)) * gust;
-              vec2 off = lean + wind * (0.26 * hB); // horizontal tip displacement in blocks
+              vec2 windDir = normalize(vec2(0.86, 0.51) + vec2((r2 - 0.5) * 0.70, (r3 - 0.5) * 0.70));
+              vec2 wind = windDir * (0.65 * sin(ph + r2 * 6.2831853) + 0.35 * sin(ph * 2.3 + wxz.x * 1.1)) * gust;
+              vec2 off = lean + wind * (0.22 * hB); // horizontal tip displacement in blocks
           
               int row;
               float sd;
-              if (perBlade == 15) { row = kRowFull[vi]; sd = kSideFull[vi]; }
-              else if (perBlade == 9) { row = kRowMid[vi]; sd = kSideMid[vi]; }
-              else { row = kRowSimple[vi]; sd = kSideSimple[vi]; }
-              float tt = row == 0 ? 0.0 : (row == 1 ? (perBlade == 15 ? 0.34 : 0.55) : (row == 2 ? (perBlade == 15 ? 0.72 : 1.0) : 1.0));
-              float wr = row == 0 ? 1.0 : (row == 1 ? (perBlade == 15 ? 0.72 : 0.58) : (row == 2 ? (perBlade == 15 ? 0.34 : 0.0) : 0.0));
+              if (perBlade == 45) { row = kRowNear[vi]; sd = kSideNear[vi]; }
+              else if (perBlade == 33) { row = kRowFull[vi]; sd = kSideFull[vi]; }
+              else if (perBlade == 27) { row = kRowMid[vi]; sd = kSideMid[vi]; }
+              else if (perBlade == 21) { row = kRowMid[vi]; sd = kSideMid[vi]; }
+              else if (perBlade == 15) { row = kRowSimple[vi]; sd = kSideSimple[vi]; }
+              else if (perBlade == 9) { row = kRowPoint[vi]; sd = kSidePoint[vi]; }
+              else { row = kRowTiny[vi]; sd = kSideTiny[vi]; }
+              float tt;
+              float wr;
+              if (perBlade == 45) {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 0.12 : (row == 2 ? 0.26 : (row == 3 ? 0.42 : (row == 4 ? 0.60 : (row == 5 ? 0.76 : (row == 6 ? 0.88 : (row == 7 ? 0.96 : 1.0)))))));
+                  wr = row == 0 ? 0.48 : (row == 1 ? 0.70 : (row == 2 ? 0.88 : (row == 3 ? 1.0 : (row == 4 ? 0.98 : (row == 5 ? 0.82 : (row == 6 ? 0.58 : (row == 7 ? 0.24 : 0.0)))))));
+              } else if (perBlade == 33) {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 0.17 : (row == 2 ? 0.38 : (row == 3 ? 0.62 : (row == 4 ? 0.84 : (row == 5 ? 0.96 : 1.0)))));
+                  wr = row == 0 ? 0.52 : (row == 1 ? 0.82 : (row == 2 ? 1.0 : (row == 3 ? 0.92 : (row == 4 ? 0.62 : (row == 5 ? 0.22 : 0.0)))));
+              } else if (perBlade == 27 || perBlade == 21) {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 0.24 : (row == 2 ? 0.54 : (row == 3 ? 0.82 : (row == 4 ? 0.96 : 1.0))));
+                  wr = row == 0 ? 0.56 : (row == 1 ? 0.90 : (row == 2 ? 0.96 : (row == 3 ? 0.58 : (row == 4 ? 0.20 : 0.0))));
+              } else if (perBlade == 15) {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 0.36 : (row == 2 ? 0.76 : 1.0));
+                  wr = row == 0 ? 0.64 : (row == 1 ? 1.0 : (row == 2 ? 0.48 : 0.0));
+              } else if (perBlade == 9) {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 0.58 : 1.0);
+                  wr = row == 0 ? 0.72 : (row == 1 ? 0.48 : 0.0);
+              } else {
+                  tt = row == 0 ? 0.0 : (row == 1 ? 1.0 : 1.0);
+                  wr = row == 0 ? 0.72 : 0.0;
+              }
           
-              // A two-axis centreline gives each blade a soft curved profile instead of a rigid card.
-              // The sideways arc peaks around the middle and returns toward the tip.
-              vec2 bendSide = vec2(-side.y, side.x);
-              float lateralCurve = ((r6 - 0.5) * 0.34 + 0.035) * hB * sin(tt * 3.14159265);
-              vec2 hz = off * (tt * tt) + bendSide * lateralCurve;
-              float hy = hB * (tt - 0.14 * tt * tt);
-              vec2 sideXZ = side * (sd * wr * wB * 0.5);
-              vec3 P = vec3(base2.x + (hz.x + sideXZ.x) * s, y - 0.03 * s + hy * s, base2.y + (hz.y + sideXZ.y) * s);
+              // A cross-plane arc bends each blade sideways, while the main lean bends it forward.
+              // These independent directions make the leaf visibly curved rather than a straight spike.
+              float lateralCurve = (r6 - 0.5) * 0.48 * hB * sin(tt * 3.14159265);
+              float twist = (r2 - 0.5) * 0.62 * tt;
+              vec2 sideAt = vec2(side.x * cos(twist) - side.y * sin(twist), side.x * sin(twist) + side.y * cos(twist));
+              float bendT = tt * tt * (3.0 - 2.0 * tt);
+              // Bend sideways across the blade plane as it rises to give the leaf a curved path.
+              vec2 hz = off * bendT + side * lateralCurve;
+              float hy = hB * (tt - 0.10 * tt * tt + 0.025 * sin(tt * 3.14159265));
+              vec2 sideXZ = sideAt * (sd * wr * wB * 0.5);
+              // Keep each blade as a single low-cost polygonal leaf; its world-stable yaw and
+              // independent curve create the volumetric field without camera-facing billboards.
+              vec3 P = vec3(base2.x + (hz.x + sideXZ.x) * s,
+                            y - 0.03 * s + hy * s,
+                            base2.y + (hz.y + sideXZ.y) * s);
           
               vec4 wp = u_model * vec4(P, 1.0);
               mat4 pm = u_proj;
@@ -2830,8 +2879,9 @@ jobs:
               vec3 tan3 = normalize(vec3(2.0 * off.x * tt, max(hB, 0.05) * (1.0 - 0.28 * tt), 2.0 * off.y * tt));
               vec3 n = normalize(cross(vec3(side.x, 0.0, side.y), tan3));
               float lit = 0.60 + 0.40 * abs(dot(n, normalize(vec3(0.35, 0.85, 0.40))));
-              float variation = 0.84 + 0.32 * r2;
-              v_color = c * 0.80 * variation;
+              float variation = 0.91 + 0.16 * r2;
+              vec3 meadowTint = vec3(0.48, 0.69, 0.53);
+              v_color = mix(c, meadowTint, 0.22) * 0.78 * variation;
               v_lit = lit;
               v_t = tt;
           }
@@ -2946,7 +2996,7 @@ jobs:
               for (const SourceAttrib *a : attrs)
                   if (a->stride <= 0 || a->buffer == 0 || a->size <= 0) return false;
               const int blades = in.bladeCount < 1 ? 1 : (in.bladeCount > 64 ? 64 : in.bladeCount);
-              const int verts = in.vertsPerBlade >= 15 ? 15 : (in.vertsPerBlade >= 9 ? 9 : 3);
+              const int verts = in.vertsPerBlade >= 45 ? 45 : (in.vertsPerBlade >= 33 ? 33 : (in.vertsPerBlade >= 27 ? 27 : (in.vertsPerBlade >= 21 ? 21 : (in.vertsPerBlade >= 15 ? 15 : (in.vertsPerBlade >= 9 ? 9 : 3)))));
           
               GLint prevVao = 0, prevProgram = 0, prevArray = 0;
               mApi.getIntegerv(kVertexArrayBinding, &prevVao);
@@ -3189,11 +3239,11 @@ jobs:
           mkdir -p tools
           cat > 'tools/render_preview.py' <<'GG_END_OF_FILE'
           #!/usr/bin/env python3
-          """Render the Grassier Grass v0.7 procedural blade geometry in an offline 3D scene.
+          """Offline VTK preview of the v0.9 Grassier Grass blade generator.
           
-          The mesh generation mirrors the GLSL shader's current root distribution, density
-          bands, blade dimensions, per-blade orientation, curvature and wind phase. It is an
-          offline geometry preview, NOT a Minecraft/LeviLauncher or mobile GPU test.
+          The root placement, 48/32/20 LOD counts, width/height ranges, blade profile,
+          lean and wind terms mirror src/blade/BladeRenderer.cpp. This is a geometry
+          preview, not a Minecraft/LeviLauncher render or Android GPU benchmark.
           Requires Python 3, NumPy and VTK 9.x.
           """
           from __future__ import annotations
@@ -3226,7 +3276,7 @@ jobs:
               return (a * (1-fx) + b * fx) * (1-fy) + (c * (1-fx) + d * fx) * fy
           
           
-          def add_tri(points, polys, colors, tri, color):
+          def add_triangle(points, polys, colors, tri, color):
               ids = vtk.vtkIdList()
               for p in tri:
                   ids.InsertNextId(points.InsertNextPoint(float(p[0]), float(p[1]), float(p[2])))
@@ -3234,159 +3284,227 @@ jobs:
               colors.InsertNextTuple3(*[int(round(255.0 * float(np.clip(c, 0.0, 1.0)))) for c in color])
           
           
+          def terrain_height(x: float, y: float) -> float:
+              # Gentle, broad undulation like the rolling field in the supplied image.
+              return (0.11 * math.sin(x * 0.34 + 0.2) + 0.075 * math.cos(y * 0.27)
+                      + 0.035 * math.sin((x + y) * 0.48))
+          
+          
+          def add_ground(renderer, width: int, depth: int):
+              points = vtk.vtkPoints(); polys = vtk.vtkCellArray(); colors = vtk.vtkUnsignedCharArray()
+              colors.SetNumberOfComponents(3)
+              for y in range(-3, depth + 2):
+                  for x in range(-3, width + 3):
+                      h = terrain_height(x, y)
+                      p00 = (x, y, h - 0.055)
+                      p10 = (x + 1, y, terrain_height(x + 1, y) - 0.055)
+                      p11 = (x + 1, y + 1, terrain_height(x + 1, y + 1) - 0.055)
+                      p01 = (x, y + 1, terrain_height(x, y + 1) - 0.055)
+                      col = np.array([0.25, 0.39, 0.27]) * (0.94 + 0.08 * vnoise(x * 0.31, y * 0.31))
+                      add_triangle(points, polys, colors, [p00, p10, p11], col)
+                      add_triangle(points, polys, colors, [p00, p11, p01], col * 1.015)
+              mesh = vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys); mesh.GetCellData().SetScalars(colors)
+              mapper = vtk.vtkPolyDataMapper(); mapper.SetInputData(mesh); mapper.SetColorModeToDirectScalars(); mapper.SetScalarModeToUseCellData()
+              actor = vtk.vtkActor(); actor.SetMapper(mapper)
+              actor.GetProperty().SetAmbient(0.68); actor.GetProperty().SetDiffuse(0.28)
+              renderer.AddActor(actor)
+          
+          
           def add_conifer(renderer, x, y, base_z, height, radius, tone):
-              trunk = vtk.vtkCylinderSource()
-              trunk.SetRadius(radius * 0.075); trunk.SetHeight(height * 0.72); trunk.SetResolution(7)
+              trunk = vtk.vtkCylinderSource(); trunk.SetRadius(radius * 0.065); trunk.SetHeight(height * 0.75); trunk.SetResolution(7)
               tm = vtk.vtkPolyDataMapper(); tm.SetInputConnection(trunk.GetOutputPort())
               ta = vtk.vtkActor(); ta.SetMapper(tm); ta.SetPosition(x, y, base_z + height * 0.36)
               ta.GetProperty().SetColor(0.25, 0.20, 0.14); renderer.AddActor(ta)
-              for layer, (zfrac, hfrac, rfrac) in enumerate(((0.34, 0.48, 1.00), (0.56, 0.42, 0.77), (0.76, 0.36, 0.54))):
-                  cone = vtk.vtkConeSource()
-                  cone.SetDirection(0.0, 0.0, 1.0)
-                  cone.SetHeight(height * hfrac); cone.SetRadius(radius * rfrac); cone.SetResolution(9)
+              for layer, (zfrac, hfrac, rfrac) in enumerate(((0.34, 0.49, 1.0), (0.57, 0.43, 0.76), (0.78, 0.34, 0.53))):
+                  cone = vtk.vtkConeSource(); cone.SetDirection(0.0, 0.0, 1.0)
+                  cone.SetHeight(height * hfrac); cone.SetRadius(radius * rfrac); cone.SetResolution(12)
                   cm = vtk.vtkPolyDataMapper(); cm.SetInputConnection(cone.GetOutputPort())
-                  ca = vtk.vtkActor(); ca.SetMapper(cm)
-                  ca.SetPosition(x, y, base_z + height * zfrac)
-                  variation = 1.0 - layer * 0.035
-                  ca.GetProperty().SetColor(tone[0] * variation, tone[1] * variation, tone[2] * variation)
-                  ca.GetProperty().SetAmbient(0.20); ca.GetProperty().SetDiffuse(0.80)
-                  renderer.AddActor(ca)
+                  ca = vtk.vtkActor(); ca.SetMapper(cm); ca.SetPosition(x, y, base_z + height * zfrac)
+                  factor = 1.0 - layer * 0.025
+                  ca.GetProperty().SetColor(tone[0] * factor, tone[1] * factor, tone[2] * factor)
+                  ca.GetProperty().SetAmbient(0.24); ca.GetProperty().SetDiffuse(0.72); renderer.AddActor(ca)
           
           
-          def render(out: Path, blocks: int = 14, seed: int = 7319):
-              points = vtk.vtkPoints()
-              polys = vtk.vtkCellArray()
-              cell_colors = vtk.vtkUnsignedCharArray()
-              cell_colors.SetName("BladeColor")
-              cell_colors.SetNumberOfComponents(3)
+          def add_yellow_tree(renderer, x, y, base_z, height, radius):
+              trunk = vtk.vtkCylinderSource(); trunk.SetRadius(radius * 0.075); trunk.SetHeight(height * 0.60); trunk.SetResolution(7)
+              tm = vtk.vtkPolyDataMapper(); tm.SetInputConnection(trunk.GetOutputPort())
+              ta = vtk.vtkActor(); ta.SetMapper(tm); ta.SetPosition(x, y, base_z + height * 0.30)
+              ta.GetProperty().SetColor(0.27, 0.20, 0.12); renderer.AddActor(ta)
+              for dx, dy, dz, scale in ((0,0,0.64,1.0), (-0.22,0.02,0.54,0.78), (0.20,-0.04,0.56,0.84), (0.02,0.18,0.76,0.68)):
+                  sphere = vtk.vtkSphereSource(); sphere.SetThetaResolution(12); sphere.SetPhiResolution(9)
+                  sphere.SetRadius(radius * scale)
+                  mapper = vtk.vtkPolyDataMapper(); mapper.SetInputConnection(sphere.GetOutputPort())
+                  actor = vtk.vtkActor(); actor.SetMapper(mapper)
+                  actor.SetPosition(x + dx * radius, y + dy * radius, base_z + height * dz)
+                  actor.GetProperty().SetColor(0.70, 0.56 + 0.04 * scale, 0.18 + 0.02 * scale)
+                  actor.GetProperty().SetAmbient(0.28); actor.GetProperty().SetDiffuse(0.70)
+                  renderer.AddActor(actor)
           
-              cam_x, cam_y = blocks * 0.5, -1.8
-              time = 2.3
-              blade_count_total = 0
+          
+          def add_box(renderer, center, size, color):
+              cube = vtk.vtkCubeSource()
+              cube.SetXLength(size[0]); cube.SetYLength(size[1]); cube.SetZLength(size[2])
+              mapper = vtk.vtkPolyDataMapper(); mapper.SetInputConnection(cube.GetOutputPort())
+              actor = vtk.vtkActor(); actor.SetMapper(mapper); actor.SetPosition(*center)
+              actor.GetProperty().SetColor(*color); actor.GetProperty().SetAmbient(0.25); actor.GetProperty().SetDiffuse(0.75)
+              renderer.AddActor(actor)
+          
+          
+          def add_reference_scale_player(renderer, x, y, base_z):
+              # Simple blocky avatar scaled to the partially submerged player in the reference.
+              add_box(renderer, (x, y, base_z + 0.70), (0.42, 0.32, 0.88), (0.14, 0.58, 0.62))
+              add_box(renderer, (x, y - 0.015, base_z + 1.40), (0.46, 0.42, 0.48), (0.64, 0.46, 0.31))
+              # Skin-colored face and two pixel-like eyes face the low camera at negative Y.
+              add_box(renderer, (x, y - 0.229, base_z + 1.40), (0.29, 0.012, 0.22), (0.78, 0.61, 0.47))
+              add_box(renderer, (x - 0.075, y - 0.239, base_z + 1.43), (0.035, 0.010, 0.035), (0.13, 0.18, 0.22))
+              add_box(renderer, (x + 0.075, y - 0.239, base_z + 1.43), (0.035, 0.010, 0.035), (0.13, 0.18, 0.22))
+              add_box(renderer, (x - 0.28, y, base_z + 0.70), (0.18, 0.27, 0.78), (0.12, 0.48, 0.55))
+              add_box(renderer, (x + 0.28, y, base_z + 0.70), (0.18, 0.27, 0.78), (0.12, 0.48, 0.55))
+              add_box(renderer, (x - 0.11, y, base_z + 0.22), (0.18, 0.28, 0.46), (0.12, 0.19, 0.40))
+              add_box(renderer, (x + 0.11, y, base_z + 0.22), (0.18, 0.28, 0.46), (0.12, 0.19, 0.40))
+          
+          
+          def render(out: Path, blocks: int = 16, seed: int = 7319, width_px: int = 1536, height_px: int = 692, azimuth: float = 0.0):
+              points = vtk.vtkPoints(); polys = vtk.vtkCellArray(); cell_colors = vtk.vtkUnsignedCharArray()
+              cell_colors.SetName("BladeColor"); cell_colors.SetNumberOfComponents(3)
+              camera_x, camera_y = blocks * 0.5, -4.3
+              clock = 2.3
+              total_blades = 0
+          
               for bx in range(blocks):
-                  for by in range(-2, blocks):
-                      dist = math.hypot((bx + 0.5) - cam_x, (by + 0.5) - cam_y)
-                      max_blades = 64 if dist < 10.0 else (40 if dist < 18.0 else 24)
-                      blade_count_total += max_blades
+                  for by in range(-3, blocks):
+                      block_dist = math.hypot((bx + 0.5) - camera_x, (by + 0.5) - camera_y)
+                      blade_count = 48 if block_dist < 10.0 else (32 if block_dist < 18.0 else 20)
+                      total_blades += blade_count
                       block_seed = pcg32(int(bx + pcg32(int(by + 1013904223))))
-                      ground_h = (0.035 * math.sin(bx * 0.52) + 0.04 * math.cos(by * 0.38)
-                                  + 0.018 * math.sin((bx + by) * 0.8))
-                      for b in range(max_blades):
+                      # Match the world-position hash in the shader; seed only changes the background trees.
+                      ground_z = terrain_height(bx + 0.5, by + 0.5)
+                      for b in range(blade_count):
                           hb = pcg32(block_seed + b * 2654435761 + 1)
                           r = [rnd32(hb)] + [rnd32(pcg32(hb + lane)) for lane in range(1, 9)]
                           cluster, member = divmod(b, 4)
-                          cell_offset = int(math.floor(rnd32(pcg32(block_seed + 17)) * 16.0))
-                          cell = (cluster * 5 + cell_offset) % 16
-                          cx, cz = cell % 4, cell // 4
-                          cluster_jit_x = rnd32(pcg32(block_seed + cluster * 37 + 19))
-                          cluster_jit_z = rnd32(pcg32(block_seed + cluster * 53 + 23))
-                          cluster_jit = np.array([0.10 + 0.80 * cluster_jit_x, 0.10 + 0.80 * cluster_jit_z])
-                          in_block = (np.array([cx, cz], dtype=float) + cluster_jit) / 4.0
-                          micro_angle = member * (math.pi * 0.5) + r[4] * 1.4
-                          micro_radius = 0.014 + 0.036 * r[5]
-                          in_block += np.array([math.cos(micro_angle), math.sin(micro_angle)]) * micro_radius
-                          in_block = np.clip(in_block, 0.02, 0.98)
+                          hc = pcg32(block_seed + cluster * 0x9E3779B9 + 0x68BC21EB)
+                          c0 = rnd32(hc); c1 = rnd32(pcg32(hc + 1)); c2 = rnd32(pcg32(hc + 2)); c3 = rnd32(pcg32(hc + 3))
+                          cluster_center = np.array([0.045 + 0.91 * c0, 0.045 + 0.91 * c1])
+                          micro_angle = r[4] * math.tau + member * 2.3999632
+                          micro_radius = 0.018 + 0.070 * r[5]
+                          in_block = np.clip(cluster_center + np.array([math.cos(micro_angle), math.sin(micro_angle)]) * micro_radius, 0.018, 0.982)
                           x, y = bx + in_block[0], by + in_block[1]
-                          wx, wy = bx + in_block[0], by + in_block[1]
+                          wx, wy = x, y
                           clump = 0.92 + 0.16 * vnoise(wx * 0.72 + 31.0, wy * 0.72 + 31.0)
-                          h = (0.70 + 0.32 * r[2]) * clump * 1.05
-                          width = 0.025 + 0.015 * r[3]
-                          angle = r[4] * math.tau
+                          h = (0.72 + 0.40 * r[2]) * clump * 1.05
+                          blade_width = 0.050 + 0.030 * r[3]
+                          field_wind = np.array([0.86 + (r[1] - 0.5) * 0.18, 0.51 + (r[2] - 0.5) * 0.18])
+                          field_wind /= max(float(np.linalg.norm(field_wind)), 1e-6)
+                          field_angle = math.atan2(field_wind[1], field_wind[0])
+                          tuft_angle = field_angle + (rnd32(pcg32(hc + 2)) - 0.5) * 0.95
+                          angle = tuft_angle + math.pi / 2 + (member - 1.5) * 0.34 + (rnd32(pcg32(hb + 7)) - 0.5) * 0.28
                           side = np.array([math.cos(angle), math.sin(angle)])
-                          lean_angle = angle + (math.pi / 2 if r[0] > 0.5 else -math.pi / 2) + (r[5] - 0.5) * 1.25
-                          lean = np.array([math.cos(lean_angle), math.sin(lean_angle)]) * ((0.24 + 0.28 * r[5]) * h)
-                          phase = time * 1.7 + wx * 0.45 + wy * 0.30
-                          gust = 0.55 + 0.45 * math.sin(time * 0.45 + wx * 0.06 + wy * 0.045)
-                          wind = np.array([0.86, 0.51]) * (0.65 * math.sin(phase) + 0.35 * math.sin(phase * 2.3 + wx * 1.1)) * gust
-                          off = lean + wind * (0.26 * h)
-                          bend_side = np.array([-side[1], side[0]])
+                          lean_angle = field_angle + (rnd32(pcg32(hc + 3)) - 0.5) * 0.86 + (r[5] - 0.5) * 0.34
+                          lean = np.array([math.cos(lean_angle), math.sin(lean_angle)]) * ((0.20 + 0.30 * r[5]) * h)
+                          phase = clock * 1.7 + wx * 0.45 + wy * 0.30
+                          gust = 0.55 + 0.45 * math.sin(clock * 0.45 + wx * 0.06 + wy * 0.045)
+                          wind_direction = np.array([0.86 + (r[1] - 0.5) * 0.70, 0.51 + (r[2] - 0.5) * 0.70])
+                          wind_direction /= max(float(np.linalg.norm(wind_direction)), 1e-6)
+                          wind = wind_direction * (0.65 * math.sin(phase + r[1] * math.tau) + 0.35 * math.sin(phase * 2.3 + wx * 1.1)) * gust
+                          off = lean + wind * (0.22 * h)
+                          yaw = (r[1] - 0.5) * 0.46
           
-                          levels = [(0.0, 1.0), (0.34, 0.72), (0.72, 0.34), (1.0, 0.0)]
+                          # Smooth, broad leaf profile. Near = four quad sections + tip; medium =
+                          # three; far = two. The renderer follows the same section-count LOD.
+                          if block_dist < 10.0:
+                              levels = [(0.00, 0.48), (0.12, 0.70), (0.26, 0.88), (0.42, 1.00), (0.60, 0.98), (0.76, 0.82), (0.88, 0.58), (0.96, 0.24), (1.00, 0.00)]
+                          elif block_dist < 18.0:
+                              levels = [(0.00, 0.52), (0.17, 0.82), (0.38, 1.00), (0.62, 0.92), (0.84, 0.62), (0.96, 0.22), (1.00, 0.00)]
+                          else:
+                              levels = [(0.00, 0.56), (0.24, 0.90), (0.54, 0.96), (0.82, 0.58), (0.96, 0.20), (1.00, 0.00)]
                           left, right = [], []
                           for t, width_factor in levels:
-                              lateral_curve = ((r[5] - 0.5) * 0.34 + 0.035) * h * math.sin(t * math.pi)
-                              center = np.array([x, y]) + off * (t * t) + bend_side * lateral_curve
-                              z = ground_h + h * (t - 0.14 * t * t)
-                              half = side * (width_factor * width * 0.5)
+                              lateral_curve = (r[5] - 0.5) * 0.48 * h * math.sin(t * math.pi)
+                              bend_t = t * t * (3.0 - 2.0 * t)
+                              center = np.array([x, y]) + off * bend_t + side * lateral_curve
+                              z = ground_z + h * (t - 0.10 * t * t + 0.025 * math.sin(t * math.pi))
+                              twist = (r[1] - 0.5) * 0.62 * t
+                              side_at = np.array([side[0] * math.cos(twist) - side[1] * math.sin(twist),
+                                                  side[0] * math.sin(twist) + side[1] * math.cos(twist)])
+                              half = side_at * (width_factor * blade_width * 0.5)
                               left.append((center[0] - half[0], center[1] - half[1], z))
                               right.append((center[0] + half[0], center[1] + half[1], z))
           
-                          tone = 0.90 + 0.22 * r[6]
-                          base = np.array([0.38, 0.68, 0.53]) * tone
-                          middle = np.clip(base * 1.03 + np.array([0.012, 0.028, 0.010]), 0, 1)
-                          upper = np.clip(base * 1.11 + np.array([0.020, 0.050, 0.012]), 0, 1)
-                          tip = np.clip(base * 1.16 + np.array([0.025, 0.060, 0.012]), 0, 1)
-                          add_tri(points, polys, cell_colors, [left[0], right[0], left[1]], base)
-                          add_tri(points, polys, cell_colors, [right[0], right[1], left[1]], base * 0.94)
-                          add_tri(points, polys, cell_colors, [left[1], right[1], left[2]], middle)
-                          add_tri(points, polys, cell_colors, [right[1], right[2], left[2]], middle * 0.96)
-                          tip_center = ((left[3][0] + right[3][0]) * 0.5,
-                                        (left[3][1] + right[3][1]) * 0.5, left[3][2])
-                          add_tri(points, polys, cell_colors, [left[2], right[2], tip_center], tip)
+                          tone = 0.92 + 0.13 * r[6]
+                          base = np.array([0.43, 0.68, 0.57]) * tone
+                          for section in range(len(levels) - 2):
+                              section_color = base * (0.98 + 0.012 * section)
+                              add_triangle(points, polys, cell_colors, [left[section], right[section], left[section + 1]], section_color)
+                              add_triangle(points, polys, cell_colors, [right[section], right[section + 1], left[section + 1]], section_color * 0.98)
+                          tip_index = len(levels) - 2
+                          tip_center = ((left[-1][0] + right[-1][0]) * 0.5,
+                                        (left[-1][1] + right[-1][1]) * 0.5, left[-1][2])
+                          add_triangle(points, polys, cell_colors, [left[tip_index], right[tip_index], tip_center], base * 1.04)
           
-              mesh = vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys)
-              mesh.GetCellData().SetScalars(cell_colors)
+              mesh = vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys); mesh.GetCellData().SetScalars(cell_colors)
               normals = vtk.vtkPolyDataNormals(); normals.SetInputData(mesh)
               normals.ConsistencyOn(); normals.AutoOrientNormalsOn(); normals.SplittingOff(); normals.Update()
               mapper = vtk.vtkPolyDataMapper(); mapper.SetInputConnection(normals.GetOutputPort())
               mapper.SetScalarModeToUseCellData(); mapper.SetColorModeToDirectScalars()
               grass_actor = vtk.vtkActor(); grass_actor.SetMapper(mapper)
-              grass_actor.GetProperty().SetAmbient(0.55); grass_actor.GetProperty().SetDiffuse(0.62)
-              grass_actor.GetProperty().SetSpecular(0.015); grass_actor.GetProperty().SetBackfaceCulling(False)
-          
-              # Matte green ground plane under the full preview field.
-              ground = vtk.vtkPlaneSource()
-              ground.SetOrigin(0.0, -2.0, -0.035)
-              ground.SetPoint1(float(blocks), -2.0, -0.035)
-              ground.SetPoint2(0.0, float(blocks), -0.035)
-              ground.SetXResolution(1); ground.SetYResolution(1)
-              ground_mapper = vtk.vtkPolyDataMapper(); ground_mapper.SetInputConnection(ground.GetOutputPort())
-              ground_actor = vtk.vtkActor(); ground_actor.SetMapper(ground_mapper)
-              ground_actor.GetProperty().SetColor(0.29, 0.47, 0.31)
-              ground_actor.GetProperty().SetAmbient(0.85); ground_actor.GetProperty().SetDiffuse(0.15)
+              grass_actor.GetProperty().SetAmbient(0.66); grass_actor.GetProperty().SetDiffuse(0.42)
+              grass_actor.GetProperty().SetSpecular(0.008); grass_actor.GetProperty().SetBackfaceCulling(False)
           
               renderer = vtk.vtkRenderer()
-              renderer.SetBackground(0.46, 0.66, 0.80); renderer.SetBackground2(0.77, 0.87, 0.91)
+              renderer.SetBackground(0.38, 0.59, 0.76); renderer.SetBackground2(0.70, 0.82, 0.87)
               renderer.GradientBackgroundOn()
-              renderer.AddActor(ground_actor); renderer.AddActor(grass_actor)
+              add_ground(renderer, blocks, blocks + 2)
+              renderer.AddActor(grass_actor)
+              add_reference_scale_player(renderer, blocks * 0.5, 4.3, terrain_height(blocks * 0.5, 4.3))
           
-              # Simple layered conifer silhouettes rather than spherical placeholder trees.
               tree_rng = np.random.default_rng(seed + 17)
-              palette = [(0.13, 0.30, 0.20), (0.18, 0.34, 0.23), (0.23, 0.39, 0.26), (0.38, 0.39, 0.19)]
-              for i in range(15):
-                  x = (i + 0.25) * blocks / 14.5 - 0.1
-                  y = blocks + tree_rng.uniform(1.5, 2.8)
-                  height = tree_rng.uniform(2.8, 4.8)
-                  radius = tree_rng.uniform(0.72, 1.35)
-                  add_conifer(renderer, x, y, -0.02, height, radius, palette[i % len(palette)])
+              palette = [(0.12, 0.29, 0.20), (0.16, 0.34, 0.23), (0.20, 0.37, 0.25), (0.25, 0.39, 0.27)]
+              # A broken tree line, with a few golden trees like the supplied screenshot.
+              for i in range(18):
+                  x = (i + 0.3) * blocks / 17.5 - 0.2
+                  y = blocks + tree_rng.uniform(1.1, 2.6)
+                  height = tree_rng.uniform(3.6, 5.8)
+                  radius = tree_rng.uniform(0.70, 1.25)
+                  if i in (3, 8, 12):
+                      add_yellow_tree(renderer, x, y, terrain_height(x, y), height * 0.78, radius * 0.9)
+                  else:
+                      add_conifer(renderer, x, y, terrain_height(x, y), height, radius, palette[i % len(palette)])
           
+              # Low sun with a soft fill produces leaf overlap and a gently hazy meadow tone.
               key = vtk.vtkLight(); key.SetLightTypeToSceneLight(); key.SetPosition(-4, -2, 9)
-              key.SetFocalPoint(blocks * 0.5, blocks * 0.55, 0.1); key.SetIntensity(0.82); renderer.AddLight(key)
-              fill = vtk.vtkLight(); fill.SetLightTypeToSceneLight(); fill.SetPosition(10, 3, 5)
-              fill.SetFocalPoint(blocks * 0.5, blocks * 0.6, 0.1); fill.SetIntensity(0.38); renderer.AddLight(fill)
+              key.SetFocalPoint(blocks * 0.5, blocks * 0.55, 0.2); key.SetIntensity(0.72); renderer.AddLight(key)
+              fill = vtk.vtkLight(); fill.SetLightTypeToSceneLight(); fill.SetPosition(10, 2, 5)
+              fill.SetFocalPoint(blocks * 0.5, blocks * 0.60, 0.1); fill.SetIntensity(0.30); renderer.AddLight(fill)
           
               cam = renderer.GetActiveCamera()
-              cam.SetPosition(blocks * 0.5, -5.0, 1.90)
-              cam.SetFocalPoint(blocks * 0.5, blocks * 0.72, 0.82)
-              cam.SetViewUp(0, 0, 1); cam.SetViewAngle(42); cam.SetClippingRange(0.05, 200)
+              cam.SetPosition(blocks * 0.5, -4.5, 1.62)
+              cam.SetFocalPoint(blocks * 0.5, blocks * 0.72, -0.55)
+              cam.SetViewUp(0, 0, 1); cam.SetViewAngle(47)
+              if azimuth:
+                  cam.Azimuth(float(azimuth))
+              cam.SetClippingRange(0.05, 220)
               renderer.ResetCameraClippingRange()
           
-              rw = vtk.vtkRenderWindow(); rw.SetOffScreenRendering(1); rw.SetSize(1600, 900)
-              rw.SetMultiSamples(8); rw.AddRenderer(renderer); rw.Render()
-              capture = vtk.vtkWindowToImageFilter(); capture.SetInput(rw); capture.SetScale(1)
+              window = vtk.vtkRenderWindow(); window.SetOffScreenRendering(1); window.SetSize(width_px, height_px)
+              window.SetMultiSamples(8); window.AddRenderer(renderer); window.Render()
+              capture = vtk.vtkWindowToImageFilter(); capture.SetInput(window); capture.SetScale(1)
               capture.SetInputBufferTypeToRGB(); capture.ReadFrontBufferOff(); capture.Update()
               writer = vtk.vtkPNGWriter(); writer.SetFileName(str(out)); writer.SetInputConnection(capture.GetOutputPort()); writer.Write()
-              rw.Finalize()
-              print(f"Rendered {blocks}x{blocks} blocks, {blade_count_total:,} blades; wrote {out}")
+              window.Finalize()
+              print(f"Rendered {blocks}x{blocks} blocks, {total_blades:,} generated blades; wrote {out}")
           
           
           if __name__ == "__main__":
               parser = argparse.ArgumentParser()
-              parser.add_argument("--out", type=Path, default=Path("grassier-v0.7-preview.png"))
-              parser.add_argument("--blocks", type=int, default=14)
+              parser.add_argument("--out", type=Path, default=Path("grassier-v0.9-preview.png"))
+              parser.add_argument("--blocks", type=int, default=16)
               parser.add_argument("--seed", type=int, default=7319)
+              parser.add_argument("--width", type=int, default=1536)
+              parser.add_argument("--height", type=int, default=692)
+              parser.add_argument("--azimuth", type=float, default=0.0, help="Rotate camera around the grass field to inspect 3D volume")
               args = parser.parse_args()
-              render(args.out, args.blocks, args.seed)
+              render(args.out, args.blocks, args.seed, args.width, args.height, args.azimuth)
           GG_END_OF_FILE
       - name: Install tools
         run: |
