@@ -4023,8 +4023,12 @@ jobs:
           chmod +x tests/resolve_variants.sh tests/glitch_regression.sh
           echo "Embedded Grassier Grass v1.1 stability-fix source files: 17"
 
-      - name: Install Android SDK and NDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK command-line tools
+        uses: android-actions/setup-android@v4
+        with:
+          # The build installs only the API platform and pinned NDK below.
+          # Empty this input to avoid legacy/default SDK package requests.
+          packages: ''
 
       - name: Install pinned NDK
         shell: bash
@@ -4088,7 +4092,7 @@ jobs:
           cmake -S . -B build/android \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=armeabi-v7a \
-            -DANDROID_PLATFORM="android-${ env.ANDROID_API }" \
+            -DANDROID_PLATFORM="android-${ANDROID_API}" \
             -DANDROID_STL=c++_static \
             -DPRELOADER_SDK_DIR="$GITHUB_WORKSPACE/preloader-sdk" \
             -DCMAKE_BUILD_TYPE=Release
