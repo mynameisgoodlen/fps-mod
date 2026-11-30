@@ -1,10 +1,10 @@
-name: Build Grassier Grass 1.6.0 - Curved Grass with Distance LOD (48 near)
+name: Build Grassier Grass 1.7.0 - Chunk LOD 48/40/28/16/8 + Performance Log
 
 # ONE-FILE PROJECT: all mod code, shader patcher, tests, CMake and packager are
 # embedded below. Only the pinned LeviLauncher SDK and official game shader
 # reference are checked out as build inputs. No ZIP or loose source files needed.
 # Put this file at .github/workflows/build-grassier-grass.yml in a repository.
-# Run Actions -> Build Grassier Grass 1.6.0 - Curved Grass with Distance LOD (48 near).
+# Run Actions -> Build Grassier Grass 1.7.0 - Chunk LOD 48/40/28/16/8 + Performance Log.
 
 on:
   workflow_dispatch:
@@ -67,7 +67,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "1.6.0-curved-distance-lod")
+          set(MOD_VERSION "1.7.0-chunk-lod-perf-log")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
           
@@ -167,48 +167,54 @@ jobs:
           }
           GG_EMBEDDED_FILE_01
           cat > 'README.md' <<'GG_EMBEDDED_FILE_02'
-          # Grassier Grass v1.6.0 — stable curved ARMv7 grass with distance LOD
+          # Grassier Grass v1.7.0 — chunk LOD + performance diagnostics
           
           A native C++ LeviLauncher mod for Minecraft Bedrock. The build targets `armeabi-v7a`, Android API 29 and the pinned 32-bit LeviLauncher preloader SDK.
           
-          ## Primary goals
+          ## Primary behaviour
           
-          - Preserve **48 blades per eligible grass-top block in the nearby area**; reduce only distant chunks through stable LOD: 40, 32, 24, then 16 blades.
-          - Restore the broad, gently curved leaf silhouette: nine unique vertices per blade, seven indexed triangles, four curved width sections and a pointed tip.
-          - Keep each block's blade positions and orientations stable while walking, rotating the camera or changing frames.
-          - Avoid chunk-wide grass disappearance after a single terrain-buffer edit.
-          - Improve performance by filtering candidate terrain quads on the CPU and caching positive and negative results.
+          - Keep **48 curved blades per eligible grass block** in nearby chunks.
+          - Reduce only distant chunks with stable chunk-level LOD: **48 / 40 / 28 / 16 / 8** blades at increasing distances.
+          - Preserve the existing broad, gently curved leaf mesh: nine unique vertices per blade and 21 indices (seven triangles).
+          - Keep every block's blade arrangement deterministic in world space; walking/camera motion does not change its seed.
+          - Keep the existing buffer mutation/cache invalidation behaviour.
           
-          ## v1.6.0 changes
+          ## v1.7.0 changes
           
-          - **World-space deterministic seed:** the seed is now derived from the transformed world-space lower corner of the source block using the game's `u_model` transform. Camera, view direction, frame and time are not part of the seed. The preview uses an identity model transform and mirrors the same hash inputs.
-          - **Restored curved geometry:** every blade uses nine unique vertices and a static 21-index pattern (seven triangles). The lower, middle and upper sections form a continuous curved leaf profile. There is no three-vertex emergency LOD that turns leaves into thin lines.
-          - **Distance LOD:** the nearest chunks retain all 48 blades. Based on horizontal distance from the camera to each 16x16 chunk's XZ bounds, the renderer uses 40 blades beyond 16 blocks, 32 beyond 32, 24 beyond 48, and 16 beyond 72. Each tier retains a stable prefix of blade IDs, so the pattern does not reroll while walking. The full nine-vertex curved shape is retained for every blade that remains.
-          - **World-anchored wind:** wind only displaces the upper blade slightly; it does not change the root, seed, orientation, width, height or topology.
-          - **CPU terrain prefilter:** indexed and de-indexed terrain quad candidates are checked for a flat horizontal top and a green biome tint before blade instances are submitted. Positive and negative results are cached.
-          - **Mutation-aware cache:** buffer data/sub-data updates, writable maps/unmaps, copies, deletes and context loss invalidate only entries referencing affected buffers. Read-only inspections do not invalidate their own cache entry.
-          - **No extra chunk-distance cutoff:** the mod does not add a second hard range threshold that can make complete grass groups pop as the player moves. Minecraft's own terrain render-distance and frustum culling remain in control.
-          - **Static indexed leaf mesh:** the index buffer is uploaded once per GL context and reused for all blade batches.
-          - **Remove dormant shell-shader cost:** opaque terrain vertex/fragment shaders now pass through unchanged. The old disabled shell path added derivatives, noise and procedural fragment calculations to every terrain pixel despite never drawing shells. Only the alpha-test fragment is wrapped to suppress vanilla short/tall grass cards.
+          - **Requested chunk LOD:** horizontal distance from the camera to the nearest point outside each 16x16 chunk's XZ bounds selects 48 blades through 16 blocks, 40 through 32, 28 through 48, 16 through 72, and 8 beyond 72. Each tier retains a stable prefix of the same block-local blade IDs.
+          - **No near-field reduction:** chunks in the first 16-block ring keep all 48 blades and the full curved nine-vertex leaf topology.
+          - **Performance log:** every 10 seconds, the mod appends a `PERF v1.7` row to `performance-log.txt`. It records average FPS, game GL draw-call counts, grass terrain-hook and blade-batch counts, rendered grass quads, cache hit/miss rate, CPU-prefilter scans, per-LOD terrain draw-batch counts, map failures, refused draws and sampled CPU time inside the mod's blade-pass/prefilter/submission path. Timing samples are taken once per 16 terrain-hook calls to keep diagnostic overhead low.
+          - **Existing normal log:** `grassier-log.txt` continues to record shader/hook startup details and exceptional events.
+          
+          ## Where to find the log on the phone
+          
+          The mod attempts these writable locations (the first available locations receive the log):
+          
+          1. `/storage/emulated/0/GrassierGrass/performance-log.txt`
+          2. `/storage/emulated/0/Download/GrassierGrass/performance-log.txt`
+          3. `/storage/emulated/0/Android/data/org.levimc.launcher/files/GrassierGrass/performance-log.txt`
+          4. The mod's private diagnostics directory under its data folder.
+          
+          Play in the same world for at least 30 seconds so several 10-second samples are written, then send `performance-log.txt` and `grassier-log.txt`. The CPU timing is not GPU execution time; the counters help distinguish high draw/quad volume, poor cache reuse, costly CPU submission, and renderer failures, but a true GPU timer is not assumed available on this device.
           
           ## Important limitations
           
           - The CPU grass prefilter is a geometry + vertex-colour heuristic, not a read of Minecraft's authoritative block ID. Some custom tint/mesh layouts can be missed, while another green horizontal surface can be misclassified.
-          - The implementation hooks the game's current terrain draw path; it is not a separately cached CPU-generated chunk mesh.
-          - It requires the OpenGL ES 3.0 shader path (`#version 300 es`) and the relevant buffer mapping/instancing support. It is not an OpenGL ES 2.0 implementation.
-          - Host-side tests and the offline VTK preview cannot confirm driver compatibility, in-game visual quality, or POCO C3 performance. **40 FPS remains a target, not a measured result.**
+          - The implementation hooks the game's current terrain draw path; it is not a separate GPU-compute grass system or a prebuilt chunk mesh.
+          - It requires the OpenGL ES 3.0 shader path (`#version 300 es`) and relevant buffer mapping/instancing support. It is not an OpenGL ES 2.0 implementation.
+          - Host-side tests and counters cannot prove POCO C3 FPS. **40 FPS remains a target, not a measured result.**
           
           ## Single-file build
           
           Use only `.github/workflows/build-grassier-grass.yml`. The workflow embeds all mod source, headers, shaders, tests, preview tools, CMake configuration and `.levipack` packaging logic. It checks out only the pinned preloader SDK and RenderChunk shader references as build inputs. The output package contains `manifest.json` and exactly one ARMv7 shared library.
           
-          ## POCO C3 validation checklist
+          ## POCO C3 test procedure
           
-          1. Record the exact APK/mod build and inspect `grassier-log.txt` for `blade draw`, `grass prefilter` and `blade draw skipped` messages.
-          2. Stand still for 20 seconds, then walk in a straight line while watching whether individual block patterns remain unchanged.
-          3. Rotate the camera through 360 degrees and approach/leave chunk boundaries; the same block should keep the same blade arrangement.
-          4. Break one grass block; only that block should lose its grass, not the rest of the chunk.
-          5. Compare FPS in the same world, weather, render distance and camera position with the mod disabled and enabled. Do not infer a 40 FPS result from host tests.
+          1. Install the v1.7.0 package and enter the same world/settings used for the 4 FPS test.
+          2. Stand still for at least 30 seconds so three performance samples are written.
+          3. Walk through several chunks and confirm the same blocks keep the same blade arrangement.
+          4. Compare FPS with the previous build in the same location, weather, view direction and render distance.
+          5. Send `performance-log.txt` and `grassier-log.txt` so the counters can identify the next bottleneck.
           GG_EMBEDDED_FILE_02
           cat > 'stub/preloader_stub.cpp' <<'GG_EMBEDDED_FILE_03'
           // Link-time stand-in for the launcher's libpreloader.so. See CMakeLists.txt.
@@ -377,6 +383,19 @@ jobs:
               std::atomic<uint32_t> lastBladeDraws{0};
               std::atomic<uint32_t> lastBladeQuads{0};
               std::atomic<uint32_t> bladeRefused{0};   // blade draws skipped because the vertex layout was unusable (total)
+              // Low-frequency, interval-based performance telemetry. These counters are
+              // exchanged every 10 seconds and do not write files in the hot draw path.
+              std::atomic<uint32_t> windowTerrainHooks{0};
+              std::atomic<uint32_t> windowBladeBatches{0};
+              std::atomic<uint32_t> windowGrassSourceQuads{0};
+              std::atomic<uint32_t> windowCacheHits{0};
+              std::atomic<uint32_t> windowCacheMisses{0};
+              std::atomic<uint32_t> windowIndexQuadsScanned{0};
+              std::atomic<uint32_t> windowEligibleGrassQuads{0};
+              std::atomic<uint32_t> windowMapFailures{0};
+              std::atomic<uint32_t> windowBladeRefused{0};
+              std::atomic<uint32_t> windowBladePassSampleUs{0};
+              std::atomic<uint32_t> windowBladePassSamples{0};
           } gStats;
           
           // ---------------------------------------------------------------------------
@@ -560,6 +579,37 @@ jobs:
                   if (f) f << stamp << line << "\n";
               }
           }
+          
+          void performanceLine(const std::string &line) {
+              std::lock_guard<std::mutex> lock(gIoMutex);
+              for (const auto &dir : gLogDirs) {
+                  std::ofstream f(dir / "performance-log.txt", std::ios::app | std::ios::binary);
+                  if (f) f << line << "\n";
+              }
+          }
+          
+          // Sampling every 16 terrain-hook calls keeps timing overhead very small. The
+          // result measures CPU time spent in our blade hook/prefilter/submission path;
+          // it is not a GPU timer and must be interpreted alongside draw/quad counters.
+          std::atomic<uint32_t> gBladePassSampleSequence{0};
+          class SampledBladePassTimer {
+          public:
+              SampledBladePassTimer() {
+                  const uint32_t n = gBladePassSampleSequence.fetch_add(1, std::memory_order_relaxed);
+                  mActive = (n & 15u) == 0u;
+                  if (mActive) mStart = std::chrono::steady_clock::now();
+              }
+              ~SampledBladePassTimer() {
+                  if (!mActive) return;
+                  const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - mStart).count();
+                  gStats.windowBladePassSampleUs.fetch_add(static_cast<uint32_t>(std::clamp<int64_t>(elapsed, 0, 1000000)), std::memory_order_relaxed);
+                  gStats.windowBladePassSamples.fetch_add(1, std::memory_order_relaxed);
+              }
+          private:
+              bool mActive = false;
+              std::chrono::steady_clock::time_point mStart{};
+          };
           
           void appendLine(const char *fileName, const std::string &line) {
               if (gDumpDir.empty()) return;
@@ -1632,10 +1682,12 @@ jobs:
                   std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
                   auto cached = gQuadRangeCache.find(key);
                   if (cached != gQuadRangeCache.end()) {
+                      gStats.windowCacheHits.fetch_add(1, std::memory_order_relaxed);
                       runs = cached->second.runs;
                       return true; // cache empty results too: most opaque terrain draws are not grass
                   }
               }
+              gStats.windowCacheMisses.fetch_add(1, std::memory_order_relaxed);
           
               bool eboMappedHere = false;
               if (!indexData) {
@@ -1663,6 +1715,7 @@ jobs:
               std::vector<uint32_t> candidates;
               candidates.reserve(static_cast<size_t>(count) / 6u);
               const uint32_t sampleQuads = static_cast<uint32_t>(count) / 6u;
+              gStats.windowIndexQuadsScanned.fetch_add(sampleQuads, std::memory_order_relaxed);
               uint32_t rejectedQuads = 0;
               uint32_t maxVertex = 0;
               for (uint32_t q = 0; q < sampleQuads; ++q) {
@@ -1697,6 +1750,7 @@ jobs:
                   ScopedArrayBufferRead posMap, colorMap;
                   const uint8_t *posData = nullptr, *colorData = nullptr;
                   if (!mapQuadAttributes(pos, color, maxVertex, posMap, colorMap, posData, colorData)) {
+                      gStats.windowMapFailures.fetch_add(1, std::memory_order_relaxed);
                       static std::atomic<uint32_t> mapFailures{0};
                       if (mapFailures.fetch_add(1, std::memory_order_relaxed) < 8)
                           diag("grass CPU prefilter skipped: source vertex buffer could not be safely read-mapped");
@@ -1704,6 +1758,7 @@ jobs:
                   }
                   const uint32_t corners[4] = {0u, 1u, 2u, 3u};
                   uint32_t rejectedByMaterial = 0;
+                  uint32_t acceptedGrassQuads = 0;
                   for (uint32_t quad : candidates) {
                       const uint32_t base = quad * 4u;
                       const uint32_t vertexCorners[4] = {base, base + corners[1], base + corners[2], base + corners[3]};
@@ -1713,9 +1768,11 @@ jobs:
                           ++rejectedByMaterial;
                           continue;
                       }
+                      ++acceptedGrassQuads;
                       if (!runs.empty() && runs.back().quadStart + runs.back().quadCount == quad) ++runs.back().quadCount;
                       else runs.push_back(QuadRun{quad, 1u});
                   }
+                  gStats.windowEligibleGrassQuads.fetch_add(acceptedGrassQuads, std::memory_order_relaxed);
                   if (rejectedByMaterial != 0) {
                       static std::atomic<uint32_t> reports{0};
                       if (reports.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -1753,23 +1810,32 @@ jobs:
                   std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
                   auto cached = gQuadRangeCache.find(key);
                   if (cached != gQuadRangeCache.end()) {
+                      gStats.windowCacheHits.fetch_add(1, std::memory_order_relaxed);
                       runs = cached->second.runs;
                       return true;
                   }
               }
+              gStats.windowCacheMisses.fetch_add(1, std::memory_order_relaxed);
+              gStats.windowIndexQuadsScanned.fetch_add(sampleQuads, std::memory_order_relaxed);
           
               ScopedArrayBufferRead posMap, colorMap;
               const uint8_t *posData = nullptr, *colorData = nullptr;
-              if (!mapQuadAttributes(pos, color, maxVertex, posMap, colorMap, posData, colorData)) return false;
+              if (!mapQuadAttributes(pos, color, maxVertex, posMap, colorMap, posData, colorData)) {
+                  gStats.windowMapFailures.fetch_add(1, std::memory_order_relaxed);
+                  return false;
+              }
+              uint32_t acceptedGrassQuads = 0;
               for (uint32_t q = 0; q < sampleQuads; ++q) {
                   const uint32_t base = static_cast<uint32_t>(firstVertex) + q * 6u;
                   const uint32_t corners[4] = {base, base + 1u, base + 3u, base + 4u};
                   const ScopedArrayBufferRead &colorRead = pos.buffer == color.buffer ? posMap : colorMap;
                   if (!isGrassTopQuad(pos, color, posData, colorData, base, corners,
                                       posMap.offset(), posMap.length(), colorRead.offset(), colorRead.length())) continue;
+                  ++acceptedGrassQuads;
                   if (!runs.empty() && runs.back().quadStart + runs.back().quadCount == q) ++runs.back().quadCount;
                   else runs.push_back(QuadRun{q, 1u});
               }
+              gStats.windowEligibleGrassQuads.fetch_add(acceptedGrassQuads, std::memory_order_relaxed);
               if (!writableSourceMapped && generation == gBufferMutationGeneration.load(std::memory_order_acquire)) {
                   std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex);
                   if (gQuadRangeCache.size() > 4096u) gQuadRangeCache.clear();
@@ -1785,7 +1851,9 @@ jobs:
               if (arrays && firstVertex < 0) return;
               const uint32_t quads = static_cast<uint32_t>(count) / 6u;
               if (quads > 16384u) return;
+              SampledBladePassTimer sampledTimer;
               gStats.terrainDraws.fetch_add(1, std::memory_order_relaxed);
+              gStats.windowTerrainHooks.fetch_add(1, std::memory_order_relaxed);
           
               const uint32_t frame = gFrame.load(std::memory_order_relaxed);
               if (rec.camFrame != frame) {
@@ -1814,6 +1882,7 @@ jobs:
           
               blade::DrawInput in;
               if (!queryAttrib(rec.aPos, in.pos) || !queryAttrib(rec.aColor, in.color) || !queryAttrib(rec.aLight, in.light)) {
+                  gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
                   const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
                   if (n < 5) diag("blade draw skipped: a vertex attribute is not enabled / not buffer backed / integer typed");
                   return;
@@ -1828,12 +1897,14 @@ jobs:
                   in.vertexStep = 6;
                   in.cornerOffset[0] = 0; in.cornerOffset[1] = 1; in.cornerOffset[2] = 3; in.cornerOffset[3] = 4;
                   if (!resolveArrayGrassRuns(firstVertex, count, in.pos, in.color, quadRuns)) {
+                      gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
                       const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
                       if (n < 8) diag("blade draw skipped: DrawArrays source vertex buffers could not be safely prefiltered");
                       return;
                   }
               } else {
                   if (!resolveQuadRuns(type, count, indices, in.pos, in.color, quadRuns)) {
+                      gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
                       const uint32_t n = gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
                       if (n < 8) diag("blade draw skipped: source buffers could not be safely prefiltered");
                       return;
@@ -1894,7 +1965,10 @@ jobs:
               if (!drawInputs.empty() && gBlade.drawBatch(drawInputs.data(), drawInputs.size())) {
                   gStats.bladeDraws.fetch_add(static_cast<uint32_t>(drawInputs.size()), std::memory_order_relaxed);
                   gStats.bladeQuads.fetch_add(renderedQuads, std::memory_order_relaxed);
+                  gStats.windowBladeBatches.fetch_add(static_cast<uint32_t>(drawInputs.size()), std::memory_order_relaxed);
+                  gStats.windowGrassSourceQuads.fetch_add(renderedQuads, std::memory_order_relaxed);
               } else if (!drawInputs.empty()) {
+                  gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
                   gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
               }
           }
@@ -1939,9 +2013,9 @@ jobs:
           using DrawArraysInstancedFn = void (*)(GLenum, GLint, GLsizei, GLsizei);
           void drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
               NestGuard nestGuard;
+              if (tNested > 1) { auto nestedOrig = fn<DrawArraysFn>(selectOrig(gEglDrawArrays, gOrigDrawArrays)); if (nestedOrig) nestedOrig(mode, first, count); return; }
               if (gCalls[kCallDrawArrays].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glDrawArrays call seen");
               auto orig = fn<DrawArraysFn>(selectOrig(gEglDrawArrays, gOrigDrawArrays));
-              if (tNested > 1) { if (orig) orig(mode, first, count); return; }
               ProgRec *rec = tCurrent.get();
               if (rec && gDrawReady.load(std::memory_order_relaxed)) {
                   syncActive(*rec);
@@ -2070,7 +2144,14 @@ jobs:
                   gLogDirs = usable;
                   if (!usable.empty()) gDumpDir = usable.front();
               }
+              // Start a clean per-launch performance log so the next diagnostic upload
+              // corresponds to one gameplay session rather than mixing old runs.
+              for (const auto &dir : usable) {
+                  std::ofstream perf(dir / "performance-log.txt", std::ios::out | std::ios::trunc | std::ios::binary);
+                  if (perf) perf << "Grassier Grass v1.7 performance log\n";
+              }
               diag("---- Grassier Grass log start ----");
+              diag("performance telemetry will be appended every 10 seconds to performance-log.txt");
               std::string list;
               for (const auto &d : usable) list += d.string() + "  ";
               diag("log folders: " + list);
@@ -2415,19 +2496,65 @@ jobs:
               const uint32_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
               {
                   static thread_local Clock::time_point lastStats{};
-                  if (lastStats.time_since_epoch().count() == 0) lastStats = now;
+                  static thread_local uint32_t lastStatsFrame = 0;
+                  if (lastStats.time_since_epoch().count() == 0) { lastStats = now; lastStatsFrame = frame; }
                   if (now - lastStats >= std::chrono::seconds(10)) {
+                      const double intervalSeconds = std::chrono::duration<double>(now - lastStats).count();
+                      const uint32_t intervalFrames = frame - lastStatsFrame;
+                      const double averageFps = intervalSeconds > 0.0 ? static_cast<double>(intervalFrames) / intervalSeconds : 0.0;
                       lastStats = now;
-                      char buf[700];
+                      lastStatsFrame = frame;
+          
+                      const blade::LodStats lod = blade::takeLodStats();
+                      // Reuse the GL hook counters already maintained by the mod instead
+                      // of adding another atomic increment to every game draw call.
+                      static thread_local uint32_t lastDrawElements = 0;
+                      static thread_local uint32_t lastDrawArrays = 0;
+                      static thread_local uint32_t lastDrawInstanced = 0;
+                      static thread_local uint32_t lastDrawRange = 0;
+                      static thread_local uint32_t lastDrawArraysInstanced = 0;
+                      const uint32_t nowDrawElements = gCalls[kCallDraw].load(std::memory_order_relaxed);
+                      const uint32_t nowDrawArrays = gCalls[kCallDrawArrays].load(std::memory_order_relaxed);
+                      const uint32_t nowDrawInstanced = gCalls[kCallDrawInstanced].load(std::memory_order_relaxed);
+                      const uint32_t nowDrawRange = gCalls[kCallDrawRange].load(std::memory_order_relaxed);
+                      const uint32_t nowDrawArraysInstanced = gCalls[kCallDrawArraysInstanced].load(std::memory_order_relaxed);
+                      const uint32_t drawElements = nowDrawElements - lastDrawElements; lastDrawElements = nowDrawElements;
+                      const uint32_t drawArrays = nowDrawArrays - lastDrawArrays; lastDrawArrays = nowDrawArrays;
+                      const uint32_t drawInstanced = nowDrawInstanced - lastDrawInstanced; lastDrawInstanced = nowDrawInstanced;
+                      const uint32_t drawRange = nowDrawRange - lastDrawRange; lastDrawRange = nowDrawRange;
+                      const uint32_t drawArraysInstanced = nowDrawArraysInstanced - lastDrawArraysInstanced;
+                      lastDrawArraysInstanced = nowDrawArraysInstanced;
+                      const uint32_t terrainHooks = gStats.windowTerrainHooks.exchange(0, std::memory_order_relaxed);
+                      const uint32_t bladeBatches = gStats.windowBladeBatches.exchange(0, std::memory_order_relaxed);
+                      const uint32_t sourceQuads = gStats.windowGrassSourceQuads.exchange(0, std::memory_order_relaxed);
+                      const uint32_t cacheHits = gStats.windowCacheHits.exchange(0, std::memory_order_relaxed);
+                      const uint32_t cacheMisses = gStats.windowCacheMisses.exchange(0, std::memory_order_relaxed);
+                      const uint32_t scannedQuads = gStats.windowIndexQuadsScanned.exchange(0, std::memory_order_relaxed);
+                      const uint32_t eligibleQuads = gStats.windowEligibleGrassQuads.exchange(0, std::memory_order_relaxed);
+                      const uint32_t mapFailures = gStats.windowMapFailures.exchange(0, std::memory_order_relaxed);
+                      const uint32_t refused = gStats.windowBladeRefused.exchange(0, std::memory_order_relaxed);
+                      const uint32_t sampleUs = gStats.windowBladePassSampleUs.exchange(0, std::memory_order_relaxed);
+                      const uint32_t sampleCount = gStats.windowBladePassSamples.exchange(0, std::memory_order_relaxed);
+                      const uint32_t cacheTotal = cacheHits + cacheMisses;
+                      const double cacheHitPercent = cacheTotal ? (100.0 * cacheHits / cacheTotal) : 0.0;
+                      const double sampledCpuAverageUs = sampleCount ? static_cast<double>(sampleUs) / sampleCount : 0.0;
+                      size_t cacheEntries = 0;
+                      { std::lock_guard<std::mutex> lock(gQuadRangeCacheMutex); cacheEntries = gQuadRangeCache.size(); }
+          
+                      char buf[1500];
                       const char *bladeState = gBladeState == BladeState::Ready ? "ready" : (gBladeState == BladeState::Failed ? "FAILED" : "not started");
                       std::snprintf(buf, sizeof(buf),
-                                    "stats: frames=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElementsInstanced=%u | "
-                                    "terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u | mode=%s blades=%s geometry=fixed-curved-9v lastFrame: terrainDraws=%u bladeDraws=%u bladeQuads=%u | bladeRefusedTotal=%u",
-                                    frame, gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(), gCalls[kCallUse].load(), gCalls[kCallDrawInstanced].load(),
-                                    gStats.vsOk.load(), gStats.fsOk.load(), gStats.programsPatched.load(),
-                                    gStats.compileFallback.load() + gStats.linkFallback.load(), gShellMode.load() ? "shells" : "blades", bladeState,
-                                    gStats.lastTerrainDraws.load(), gStats.lastBladeDraws.load(), gStats.lastBladeQuads.load(), gStats.bladeRefused.load());
+                          "PERF v1.7 window=%.1fs frames=%u avgFPS=%.2f | GLdraw elements=%u arrays=%u elementsInstanced=%u range=%u arraysInstanced=%u | "
+                          "grass terrainHooks=%u bladeBatches=%u renderedGrassQuads=%u newlyClassifiedGrassQuads=%u scannedQuads=%u | "
+                          "cache hit=%u miss=%u hitRate=%.1f%% entries=%zu | LOD drawBatches[48=%u,40=%u,28=%u,16=%u,8=%u] | "
+                          "sampledBladePassCPU avg=%.1fus n=%u gpuTimer=not-measured mapFailures=%u bladeRefused=%u shaderFallbacks=%u bladeRenderer=%s",
+                          intervalSeconds, intervalFrames, averageFps, drawElements, drawArrays, drawInstanced, drawRange, drawArraysInstanced,
+                          terrainHooks, bladeBatches, sourceQuads, eligibleQuads, scannedQuads, cacheHits, cacheMisses, cacheHitPercent, cacheEntries,
+                          lod.chunks48, lod.chunks40, lod.chunks28, lod.chunks16, lod.chunks8, sampledCpuAverageUs, sampleCount, mapFailures, refused,
+                          gStats.compileFallback.load() + gStats.linkFallback.load(), bladeState);
+                      performanceLine(buf);
                       diag(buf);
+          
                       static bool listed = false;
                       if (!listed && frame > 400) {
                           listed = true;
@@ -3173,15 +3300,25 @@ jobs:
               int bladeCount = 48; // maximum / near-field blade count
               int vertsPerBlade = 9; // nine unique indexed vertices; twenty-one indices form four curved sections
               float fadeNear = 16.0f; // chunk-AABB distance at which far LOD begins
-              float fadeFar = 72.0f;  // beyond this distance the 16-blade far LOD is used
+              float fadeFar = 72.0f;  // beyond this distance the 8-blade far LOD is used
               float heightScale = 1.05f;
               uint32_t frameId = 0;
+          };
+          
+          // Chunk-level LOD counters collected over the last diagnostics interval.
+          struct LodStats {
+              uint32_t chunks48 = 0;
+              uint32_t chunks40 = 0;
+              uint32_t chunks28 = 0;
+              uint32_t chunks16 = 0;
+              uint32_t chunks8 = 0;
           };
           
           // Stable distance LOD policy, exposed for host regression tests.
           // distanceSquared is horizontal distance from the camera to the nearest point
           // outside the rendered 16x16 chunk's XZ bounds.
           int bladeCountForDistanceSquared(float distanceSquared) noexcept;
+          LodStats takeLodStats() noexcept;
           
           class BladeRenderer {
           public:
@@ -3210,6 +3347,7 @@ jobs:
           
           #include <algorithm>
           #include <array>
+          #include <atomic>
           #include <cmath>
           #include <cstddef>
           #include <cstdint>
@@ -3234,6 +3372,11 @@ jobs:
           constexpr int kUniqueVerticesPerBlade = 9;
           constexpr int kIndicesPerBlade = 21;
           constexpr int kBladeIndexCount = kBladeCount * kIndicesPerBlade;
+          std::atomic<uint32_t> gLod48Chunks{0};
+          std::atomic<uint32_t> gLod40Chunks{0};
+          std::atomic<uint32_t> gLod28Chunks{0};
+          std::atomic<uint32_t> gLod16Chunks{0};
+          std::atomic<uint32_t> gLod8Chunks{0};
           
           enum Uniform { uModel, uView, uProj, uSubPixel, uFogCtl, uMeshCtx, uViewPosTime, uFogAlpha, uFogColor, uBlade, uLightmap, uCount };
           const char *const kUniformNames[uCount] = {
@@ -3422,14 +3565,24 @@ jobs:
           } // namespace
           
           int bladeCountForDistanceSquared(float distanceSquared) noexcept {
-              // Keep the full visual density in and immediately around nearby chunks.
-              // Each lower tier keeps a stable prefix of blade IDs; no random seed changes,
-              // camera-relative shuffling, or per-frame density noise is involved.
+              // Chunk-level policy requested for the POCO C3: keep the close field rich,
+              // then spend progressively less vertex work on distant chunks. Every tier
+              // uses a stable prefix of the same block-local blade IDs; it never rerolls.
               if (!std::isfinite(distanceSquared) || distanceSquared <= 16.0f * 16.0f) return kBladeCount;
               if (distanceSquared <= 32.0f * 32.0f) return 40;
-              if (distanceSquared <= 48.0f * 48.0f) return 32;
-              if (distanceSquared <= 72.0f * 72.0f) return 24;
-              return 16;
+              if (distanceSquared <= 48.0f * 48.0f) return 28;
+              if (distanceSquared <= 72.0f * 72.0f) return 16;
+              return 8;
+          }
+          
+          LodStats takeLodStats() noexcept {
+              return LodStats{
+                  gLod48Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod40Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod28Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod16Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod8Chunks.exchange(0, std::memory_order_relaxed),
+              };
           }
           
           namespace {
@@ -3636,6 +3789,15 @@ jobs:
               mApi.bindVertexArray(static_cast<GLuint>(previousVao));
               mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(previousArray));
               mApi.useProgram(first.restoreProgram);
+              if (rendered) {
+                  switch (lodBladeCount) {
+                      case 48: gLod48Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                      case 40: gLod40Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                      case 28: gLod28Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                      case 16: gLod16Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                      default: gLod8Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                  }
+              }
               return rendered;
           }
           
@@ -3858,27 +4020,33 @@ jobs:
           cat > 'tests/BladeLodTest.cpp' <<'GG_EMBEDDED_FILE_20'
           #include "blade/BladeRenderer.h"
           
+          #include <cmath>
           #include <cstdio>
+          #include <limits>
           
           int main() {
               using gg::blade::bladeCountForDistanceSquared;
               struct Case { float d2; int expected; const char *name; };
               const Case cases[] = {
                   {0.0f, 48, "inside near chunk ring"},
-                  {255.9f, 48, "near boundary retains all blades"},
-                  {256.1f, 40, "first far tier"},
-                  {1024.1f, 32, "second far tier"},
-                  {2304.1f, 24, "third far tier"},
-                  {5184.1f, 16, "outer far tier"},
+                  {255.9f, 48, "near chunk boundary keeps 48"},
+                  {256.1f, 40, "second chunk ring uses 40"},
+                  {1024.0f, 40, "32-block boundary keeps 40"},
+                  {1024.1f, 28, "third chunk ring uses 28"},
+                  {2304.0f, 28, "48-block boundary keeps 28"},
+                  {2304.1f, 16, "fourth chunk ring uses 16"},
+                  {5184.0f, 16, "72-block boundary keeps 16"},
+                  {5184.1f, 8, "outer chunk ring uses 8"},
+                  {std::numeric_limits<float>::quiet_NaN(), 48, "invalid distance fails safe to near tier"},
               };
               for (const auto &test : cases) {
                   const int actual = bladeCountForDistanceSquared(test.d2);
                   if (actual != test.expected) {
-                      std::printf("FAIL %s: expected %d, got %d\\n", test.name, test.expected, actual);
+                      std::printf("FAIL %s: expected %d, got %d\n", test.name, test.expected, actual);
                       return 1;
                   }
               }
-              std::puts("BLADE DISTANCE LOD TESTS PASSED");
+              std::puts("BLADE DISTANCE LOD TESTS PASSED (48/40/28/16/8)");
               return 0;
           }
           GG_EMBEDDED_FILE_20
@@ -3985,12 +4153,20 @@ jobs:
           ! grep -Fq 'kFragmentInjection' src/shader/ShaderPatcher.cpp
           grep -Fq 'terrain program {} unusable (linked={} u_model={} view={})' src/GrassierGrass.cpp
           
-          echo 'GLITCH, STABLE-SEED, CURVED-9V, NEAR-DENSITY, DISTANCE-LOD, CACHE, AND LOW-OVERHEAD SHADER REGRESSION CHECKS PASSED'
+          echo 'GLITCH, STABLE-SEED, CURVED-9V, 48/40/28/16/8 CHUNK LOD, PERFORMANCE LOG, CACHE, AND LOW-OVERHEAD SHADER REGRESSION CHECKS PASSED'
           
           # Distance LOD is chunk-stable and leaves nearby density untouched.
           grep -Fq 'int bladeCountForDistanceSquared(float distanceSquared) noexcept' src/blade/BladeRenderer.h
           grep -Fq 'const int lodBladeCount = bladeCountForChunk(first);' src/blade/BladeRenderer.cpp
           grep -Fq 'const GLsizei lodIndexCount = static_cast<GLsizei>(lodBladeCount * kIndicesPerBlade);' src/blade/BladeRenderer.cpp
+          grep -Fq 'if (distanceSquared <= 48.0f * 48.0f) return 28;' src/blade/BladeRenderer.cpp
+          grep -Fq 'if (distanceSquared <= 72.0f * 72.0f) return 16;' src/blade/BladeRenderer.cpp
+          grep -Fq 'return 8;' src/blade/BladeRenderer.cpp
+          grep -Fq 'LodStats takeLodStats() noexcept' src/blade/BladeRenderer.cpp
+          grep -Fq 'gLod8Chunks.fetch_add(1' src/blade/BladeRenderer.cpp
+          grep -Fq 'performanceLine(buf);' src/GrassierGrass.cpp
+          grep -Fq 'avgFPS=%.2f' src/GrassierGrass.cpp
+          grep -Fq 'drawBatches[48=%u,40=%u,28=%u,16=%u,8=%u]' src/GrassierGrass.cpp
           grep -Fq 'mApi.drawElementsInstanced(kTriangles, lodIndexCount' src/blade/BladeRenderer.cpp
           mkdir -p build
           g++ -std=c++20 -O1 -Wall -Wextra -Isrc tests/BladeLodTest.cpp src/blade/BladeRenderer.cpp -o build/blade_lod_test
@@ -4189,7 +4365,7 @@ jobs:
               print(f"Rendered {blocks}x{blocks} blocks, {total:,} fixed 48-blade blocks; wrote {out}")
           
           if __name__=='__main__':
-              p=argparse.ArgumentParser(); p.add_argument('--out',type=Path,default=Path('grassier-v1.6.0-preview.png'))
+              p=argparse.ArgumentParser(); p.add_argument('--out',type=Path,default=Path('grassier-v1.7.0-preview.png'))
               p.add_argument('--blocks',type=int,default=16); p.add_argument('--width',type=int,default=1536); p.add_argument('--height',type=int,default=692)
               p.add_argument('--azimuth',type=float,default=0.0); a=p.parse_args(); render(a.out,a.blocks,a.width,a.height,a.azimuth)
           GG_EMBEDDED_FILE_16
@@ -4271,7 +4447,7 @@ jobs:
           GG_EMBEDDED_FILE_19
 
           chmod +x tests/resolve_variants.sh tests/glitch_regression.sh
-          echo "Embedded Grassier Grass v1.6.0 source files: 21"
+          echo "Embedded Grassier Grass v1.7.0 source files: 21"
 
       - name: Install Android SDK command-line tools
         uses: android-actions/setup-android@v4
@@ -4398,7 +4574,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: grassier-grass-v1.6.0-curved-lod
+          name: grassier-grass-v1.7.0-chunk-lod-perf-log
           path: |
             build/android/*.levipack
             build/patcher_test.log
@@ -4412,15 +4588,15 @@ jobs:
         if: ${{ inputs.release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: grassier-grass-v1.6.0-${{ github.run_number }}
-          name: Grassier Grass v1.6.0 - Curved Geometry with Distance LOD (48 near)
+          tag_name: grassier-grass-v1.7.0-${{ github.run_number }}
+          name: Grassier Grass v1.7.0 - Chunk LOD 48/40/28/16/8 + Performance Log
           generate_release_notes: false
           body: |
-            Grassier Grass v1.6.0 curved-leaf distance-LOD revision for LeviLauncher ARMv7. Near chunks retain 48 blades; distant chunks use stable 40/32/24/16 blade tiers.
-            The renderer keeps 48 blades near the player and applies stable chunk-distance LOD at longer range (40/32/24/16 blades), preserving the nine-vertex curved-leaf mesh for every retained blade.
+            Grassier Grass v1.7.0 curved-leaf chunk-LOD and performance-diagnostics revision for LeviLauncher ARMv7. Chunk batches use stable LOD tiers of 48/40/28/16/8 blades per eligible block at increasing horizontal distances.
+            The renderer keeps 48 blades through 16 blocks, then uses 40/28/16/8 blades in successive chunk-distance tiers. Every retained blade keeps the nine-vertex curved-leaf mesh; only the distant chunk index count changes.
             Blade placement is seeded from the transformed world-space block origin; camera and frame state are excluded from the seed.
             CPU prefiltering, positive/negative cache entries and mutation-aware invalidation reduce unnecessary terrain work.
 
-            Host C++/shader-structure tests, generated GLSL validation and ARMv7 package checks run in this workflow.
+            The workflow runs host C++/shader-structure tests, generated GLSL validation and ARMv7 package checks. Runtime performance telemetry is written on the phone to performance-log.txt every 10 seconds.
             The offline geometry preview is not a Minecraft GPU test. Actual in-game stability and POCO C3 FPS still require device testing.
           files: ${{ env.PACKAGE_PATH }}
