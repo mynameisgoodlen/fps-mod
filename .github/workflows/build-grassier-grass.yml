@@ -59,7 +59,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "0.2.0-blades")
+          set(MOD_VERSION "0.3.0-3d")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
 
@@ -379,6 +379,11 @@ jobs:
           std::atomic<uint32_t> gFrame{0};
           std::atomic<float> gTime{0.0f};
           std::atomic<bool> gDrawReady{false}; // every call the draw path needs was resolved
+          std::atomic<float> gQuality{1.0f};   // blade quality 0.3..1, adjusted at runtime to keep the frame rate up
+          using EglGetCurrentContextFn = void *(*)();
+          EglGetCurrentContextFn gEglGetCurrentContext = nullptr;
+          void *gMainContext = nullptr;         // EGL context that presents frames (render thread only)
+          void *gBladeContext = nullptr;        // EGL context the blade renderer's GL objects belong to
           std::atomic<bool> gShellMode{false}; // old layered-shell look (grassier.cfg: mode=shells); the default is real blades
 
           // Diagnostics output (all under <data dir>/shader-dump)
@@ -624,6 +629,29 @@ jobs:
 
           EGLBoolean swapBuffersDetour(EGLDisplay display, EGLSurface surface) {
               if (gCalls[kCallSwap].fetch_add(1, std::memory_order_relaxed) == 0) diag("first eglSwapBuffers call seen");
+              if (gEglGetCurrentContext) {
+                  void *ctx = gEglGetCurrentContext();
+                  if (ctx && ctx != gMainContext) {
+                      if (gMainContext != nullptr) {
+                          // The game came back from the background (or was otherwise given a fresh GL context): every GL object id we
+                          // remember belongs to the dead context and may now name something else. Forget it all; the game recompiles.
+                          {
+                              std::lock_guard<std::mutex> lock(gMutex);
+                              gShaders.clear();
+                              gProgramShaders.clear();
+                              gProgs.clear();
+                              gProgCount.store(0, std::memory_order_relaxed);
+                          }
+                          gProgGen.fetch_add(1, std::memory_order_relaxed);
+                          tCurrent.reset();
+                          tCurrentId = 0;
+                          char buf[120];
+                          std::snprintf(buf, sizeof(buf), "EGL context changed (%p -> %p): cleared shader/program records", gMainContext, ctx);
+                          diag(buf);
+                      }
+                      gMainContext = ctx;
+                  }
+              }
               GrassierGrassMod::instance().onPresent();
               const auto orig = fn<EglSwapBuffersFn>(gOrigSwapBuffers);
               return orig ? orig(display, surface) : kEglFalse;
@@ -973,8 +1001,18 @@ jobs:
           }
 
           bool ensureBlade() {
+              void *ctx = gEglGetCurrentContext ? gEglGetCurrentContext() : nullptr;
+              if (gBladeState != BladeState::Unknown && ctx != gBladeContext) {
+                  // GL objects of the old context are gone (app was in the background): rebuild in the current one.
+                  gBlade.shutdown();
+                  gBladeState = BladeState::Unknown;
+                  char buf[120];
+                  std::snprintf(buf, sizeof(buf), "GL context changed (%p -> %p): rebuilding the blade renderer", gBladeContext, ctx);
+                  diag(buf);
+              }
               if (gBladeState == BladeState::Ready) return true;
               if (gBladeState == BladeState::Failed) return false;
+              gBladeContext = ctx;
               std::string err;
               if (!gBladeApi.complete() || !gGetAttribLocation || !gGetVertexAttribiv || !gGetVertexAttribPointerv || !gGetUniformiv) {
                   err = "GL entry points missing";
@@ -1117,7 +1155,15 @@ jobs:
               const float dy = model[13] + kHalfChunk - rec.cam[1];
               const float dz = model[14] + kHalfChunk - rec.cam[2];
               const float d2 = dx * dx + dy * dy + dz * dz;
-              if (!(d2 < kBladeRange * kBladeRange)) return;
+              // Never draw with a program that is not the one the game has bound right now (stale record after a context change).
+              GLint boundProgram = 0;
+              gBladeApi.getIntegerv(0x8B8D, &boundProgram);
+              if (static_cast<GLuint>(boundProgram) != rec.id) return;
+              const float quality = gQuality.load(std::memory_order_relaxed);
+              const float dmin = std::max(0.0f, std::sqrt(d2) - 12.0f); // nearest part of this sub-chunk is up to ~12 blocks closer than its centre
+              const float fadeNear = 5.0f;
+              const float fadeFar = kBladeRange * (0.55f + 0.45f * quality);
+              if (dmin >= fadeFar) return;
 
               if (!rec.bladeResolved) resolveBladeLocations(rec);
               if (!rec.bladeUsable) return;
@@ -1153,7 +1199,15 @@ jobs:
               in.fogColor = rec.fogColor;
               in.lightmapUnit = rec.lightUnit;
               in.time = gTime.load(std::memory_order_relaxed);
-              in.gridPerAxis = d2 < 10.0f * 10.0f ? 4 : (d2 < 18.0f * 18.0f ? 3 : 2);
+              {
+                  const float x = std::clamp((dmin - fadeNear) / (fadeFar - fadeNear), 0.0f, 1.0f);
+                  const float keep = 1.0f - x * x * (3.0f - 2.0f * x); // same smoothstep as the shader
+                  const int n = static_cast<int>(std::ceil(16.0f * keep * (0.35f + 0.65f * quality)));
+                  in.bladeCount = std::clamp(n, 1, 16);
+                  in.vertsPerBlade = dmin < 9.0f ? 9 : 3;
+                  in.fadeNear = fadeNear;
+                  in.fadeFar = fadeFar;
+              }
               in.heightScale = std::clamp(gSettings.height.load(std::memory_order_relaxed), 0.2f, 1.4f) / 0.70f;
               in.frameId = frame;
 
@@ -1162,9 +1216,9 @@ jobs:
                   ++logged;
                   char buf[560];
                   std::snprintf(buf, sizeof(buf),
-                                "blade draw #%u: quads=%u quadStart=%u indexType=0x%x grid=%d | pos size=%d type=0x%x norm=%d stride=%d buf=%u off=%lu | "
+                                "blade draw #%u: quads=%u quadStart=%u indexType=0x%x bladesx100+verts=%d | pos size=%d type=0x%x norm=%d stride=%d buf=%u off=%lu | "
                                 "color size=%d type=0x%x norm=%d buf=%u off=%lu | light size=%d type=0x%x norm=%d buf=%u off=%lu | chunk origin %.1f %.1f %.1f | lightUnit=%d",
-                                logged, quads, in.quadStart, static_cast<unsigned>(type), in.gridPerAxis, in.pos.size, static_cast<unsigned>(in.pos.type),
+                                logged, quads, in.quadStart, static_cast<unsigned>(type), in.bladeCount * 100 + in.vertsPerBlade, in.pos.size, static_cast<unsigned>(in.pos.type),
                                 in.pos.normalized ? 1 : 0, in.pos.stride, in.pos.buffer, static_cast<unsigned long>(in.pos.offset), in.color.size,
                                 static_cast<unsigned>(in.color.type), in.color.normalized ? 1 : 0, in.color.buffer, static_cast<unsigned long>(in.color.offset),
                                 in.light.size, static_cast<unsigned>(in.light.type), in.light.normalized ? 1 : 0, in.light.buffer,
@@ -1478,6 +1532,8 @@ jobs:
                   return p ? p : dlsym(RTLD_DEFAULT, name);
               };
 
+              gEglGetCurrentContext = reinterpret_cast<EglGetCurrentContextFn>(dlsym(mEglLibrary, "eglGetCurrentContext"));
+              if (!gEglGetCurrentContext) diag("eglGetCurrentContext not found: context-loss detection disabled");
               gCompileShader = reinterpret_cast<CompileShaderFn>(resolveGl("glCompileShader"));
               gGetShaderiv = reinterpret_cast<GetShaderivFn>(resolveGl("glGetShaderiv"));
               gGetShaderInfoLog = reinterpret_cast<GetShaderInfoLogFn>(resolveGl("glGetShaderInfoLog"));
@@ -1643,6 +1699,38 @@ jobs:
               gTime.store(static_cast<float>(std::fmod(seconds, 3600.0)), std::memory_order_relaxed);
               const uint32_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
               {
+                  // Quality governor: keep the game playable on weak GPUs by thinning the blades when the frame rate drops,
+                  // and bringing them back slowly when there is headroom.
+                  static thread_local Clock::time_point windowStart{};
+                  static thread_local uint32_t windowFrames = 0;
+                  static thread_local int lowWindows = 0;
+                  if (windowStart.time_since_epoch().count() == 0) windowStart = now;
+                  ++windowFrames;
+                  const double elapsed = std::chrono::duration<double>(now - windowStart).count();
+                  if (elapsed >= 1.0) {
+                      const double fps = windowFrames / elapsed;
+                      windowStart = now;
+                      windowFrames = 0;
+                      const bool bladesActive = gStats.lastBladeDraws.load(std::memory_order_relaxed) > 0;
+                      float q = gQuality.load(std::memory_order_relaxed);
+                      const float before = q;
+                      if (bladesActive && fps < 26.0) {
+                          lowWindows = 0;
+                          q = std::max(0.30f, q * (fps < 18.0 ? 0.75f : 0.88f));
+                      } else if (fps > 40.0 && q < 1.0f) {
+                          if (++lowWindows >= 3) { lowWindows = 0; q = std::min(1.0f, q * 1.08f); }
+                      } else {
+                          lowWindows = 0;
+                      }
+                      if (q != before) {
+                          gQuality.store(q, std::memory_order_relaxed);
+                          char qb[100];
+                          std::snprintf(qb, sizeof(qb), "quality governor: fps=%.1f quality %.2f -> %.2f", fps, before, q);
+                          diag(qb);
+                      }
+                  }
+              }
+              {
                   static thread_local Clock::time_point lastStats{};
                   if (lastStats.time_since_epoch().count() == 0) lastStats = now;
                   if (now - lastStats >= std::chrono::seconds(10)) {
@@ -1651,10 +1739,10 @@ jobs:
                       const char *bladeState = gBladeState == BladeState::Ready ? "ready" : (gBladeState == BladeState::Failed ? "FAILED" : "not started");
                       std::snprintf(buf, sizeof(buf),
                                     "stats: frames=%u glShaderSource=%u glLinkProgram=%u glUseProgram=%u glDrawElementsInstanced=%u | "
-                                    "terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u | mode=%s blades=%s lastFrame: terrainDraws=%u bladeDraws=%u bladeQuads=%u | bladeRefusedTotal=%u",
+                                    "terrainVS=%u terrainFS=%u grassPrograms=%u fallbacks=%u | mode=%s blades=%s quality=%.2f lastFrame: terrainDraws=%u bladeDraws=%u bladeQuads=%u | bladeRefusedTotal=%u",
                                     frame, gCalls[kCallShaderSource].load(), gCalls[kCallLink].load(), gCalls[kCallUse].load(), gCalls[kCallDrawInstanced].load(),
                                     gStats.vsOk.load(), gStats.fsOk.load(), gStats.programsPatched.load(),
-                                    gStats.compileFallback.load() + gStats.linkFallback.load(), gShellMode.load() ? "shells" : "blades", bladeState,
+                                    gStats.compileFallback.load() + gStats.linkFallback.load(), gShellMode.load() ? "shells" : "blades", bladeState, gQuality.load(),
                                     gStats.lastTerrainDraws.load(), gStats.lastBladeDraws.load(), gStats.lastBladeQuads.load(), gStats.bladeRefused.load());
                       diag(buf);
                       static bool listed = false;
@@ -2445,7 +2533,10 @@ jobs:
               const float *fogColor = nullptr;    // vec4 FogColor
               int lightmapUnit = 1;               // texture unit the game bound the light map to
               float time = 0.0f;                  // seconds, for wind
-              int gridPerAxis = 3;                // blades per block = gridPerAxis^2
+              int bladeCount = 16;                // blades per block drawn at most (1..16, nested: fewer = a subset of the same blades)
+              int vertsPerBlade = 9;              // 9 = curved 3-triangle blade (near), 3 = single triangle (far)
+              float fadeNear = 5.0f;              // blades thin out from this distance (blocks) ...
+              float fadeFar = 28.0f;              // ... and are gone at this one
               float heightScale = 1.0f;
               uint32_t frameId = 0;               // lets the renderer skip re-uploading per-frame uniforms
           };
@@ -2491,9 +2582,9 @@ jobs:
           constexpr GLenum kCullFace = 0x0B44;
           constexpr GLenum kNoError = 0;
 
-          enum Uniform { uModel, uView, uProj, uSubPixel, uFogCtl, uMeshCtx, uViewPosTime, uFogAlpha, uFogColor, uBlade, uLightmap, uCount };
+          enum Uniform { uModel, uView, uProj, uSubPixel, uFogCtl, uMeshCtx, uViewPosTime, uFogAlpha, uFogColor, uBlade, uLod, uLightmap, uCount };
           const char *const kUniformNames[uCount] = {"u_model",   "u_view",     "u_proj",     "u_subPixel", "u_fogCtl", "u_meshCtx",
-                                                     "u_viewPosTime", "u_fogAlpha", "u_fogColor", "u_blade",    "s_LightMapTexture"};
+                                                     "u_viewPosTime", "u_fogAlpha", "u_fogColor", "u_blade", "u_lod", "s_LightMapTexture"};
 
           const char *const kVsSrc = R"GLSL(#version 310 es
           precision highp float;
@@ -2516,12 +2607,20 @@ jobs:
           uniform vec4 u_viewPosTime;
           uniform vec4 u_fogAlpha;
           uniform vec4 u_fogColor;
-          uniform vec4 u_blade; // x = time, y = blades per axis, z = height scale
+          uniform vec4 u_blade; // x = time, y = max blades per block, z = height scale, w = vertices per blade (3 or 9)
+          uniform vec4 u_lod;   // x = fade start distance, y = fade end distance
 
           out vec3 v_color;
           out float v_t;
+          out float v_lit;
           out vec2 v_lightUV;
           out vec4 v_fog;
+
+          const int kCell[16] = int[16](5, 10, 0, 15, 6, 9, 3, 12, 1, 14, 4, 11, 7, 8, 2, 13);
+          const int kRowFull[9] = int[9](0, 0, 1, 0, 1, 1, 1, 1, 2);
+          const float kSideFull[9] = float[9](-1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 0.0);
+          const int kRowSimple[3] = int[3](0, 0, 2);
+          const float kSideSimple[3] = float[3](-1.0, 1.0, 0.0);
 
           uint pcg(uint v) {
               uint s = v * 747796405u + 2891336453u;
@@ -2545,15 +2644,17 @@ jobs:
               gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
               v_color = vec3(0.0);
               v_t = 0.0;
+              v_lit = 1.0;
               v_lightUV = vec2(0.0);
               v_fog = vec4(0.0);
           }
 
           void main() {
-              int g = int(u_blade.y + 0.5);
-              int b = gl_VertexID / 3;
-              int vi = gl_VertexID - b * 3;
-              if (b >= g * g) { kill(); return; }
+              bool full = u_blade.w > 4.0;
+              int perBlade = full ? 9 : 3;
+              int b = gl_VertexID / perBlade;
+              int vi = gl_VertexID - b * perBlade;
+              if (float(b) >= u_blade.y) { kill(); return; }
 
               // Only flat, square, one-block, grass-tinted faces carry blades (= tops of grass blocks).
               vec3 mn = min(min(a_p0, a_p1), min(a_p2, a_p3));
@@ -2568,8 +2669,14 @@ jobs:
               vec3 c = a_col.rgb;
               if (!(c.g > c.b * 1.12 && c.g > c.r * 0.80 && c.g > 0.12)) { kill(); return; }
 
-              // Everything below is hashed from the block's world position: blades stay put forever.
+              // Distance fade: blade b exists while the keep fraction covers its rank, and grows/shrinks smoothly (no popping).
               vec3 mnW = (u_model * vec4(mn, 1.0)).xyz;
+              float dq = length(u_viewPosTime.xyz - (mnW + vec3(0.5, 0.0, 0.5)));
+              float keep = 1.0 - smoothstep(u_lod.x, u_lod.y, dq);
+              float vis = clamp(keep * 16.0 - float(b), 0.0, 1.0);
+              if (vis <= 0.01) { kill(); return; }
+
+              // Everything below is hashed from the block's world position: blades stay put forever.
               uint h0 = pcg(uint(int(floor(mnW.x + 0.5))) + pcg(uint(int(floor(mnW.z + 0.5))) + 1013904223u) +
                             uint(int(floor(mnW.y + 0.5))) * 374761393u);
               uint hb = pcg(h0 + uint(b) * 2654435761u + 1u);
@@ -2580,37 +2687,38 @@ jobs:
               float r5 = rnd(pcg(hb + 4u));
               float r6 = rnd(pcg(hb + 5u));
 
-              float fg = float(g);
-              vec2 cell = vec2(float(b - (b / g) * g), float(b / g));
-              vec2 jit = vec2(0.12 + 0.76 * r1, 0.12 + 0.76 * r2);
-              vec2 inBlock = (cell + jit) / fg;            // 0..1 inside the block
+              int cell = kCell[b];
+              vec2 cellXY = vec2(float(cell & 3), float(cell >> 2));
+              vec2 jit = vec2(0.10 + 0.80 * r1, 0.10 + 0.80 * r2);
+              vec2 inBlock = (cellXY + jit) * 0.25;           // 0..1 inside the block
               vec2 base2 = mn.xz + inBlock * s;
               vec2 wxz = mnW.xz + inBlock;
 
               float clump = 0.72 + 0.56 * vnoise(wxz * 0.45 + 31.0);
-              float hB = (0.30 + 0.42 * r3) * clump * u_blade.z;      // blade height in blocks
-              float wB = (0.085 + 0.045 * r4) * pow(4.0 / fg, 0.6);   // blade width at the base in blocks
+              float hB = (0.42 + 0.60 * r3) * clump * u_blade.z * vis;           // blade height in blocks
+              float wB = (0.10 + 0.05 * r4) * mix(1.7, 1.0, keep) * vis;         // blade width at the base in blocks
               float ang = r5 * 6.2831853;
               vec2 side = vec2(cos(ang), sin(ang));
               float leanAng = ang + (r1 > 0.5 ? 1.5708 : -1.5708) + (r6 - 0.5) * 1.6;
-              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.10 + 0.20 * r6) * hB);
+              vec2 lean = vec2(cos(leanAng), sin(leanAng)) * ((0.14 + 0.26 * r6) * hB);
 
               float t = u_blade.x;
               float ph = t * 1.7 + dot(wxz, vec2(0.45, 0.30));
               float gust = 0.55 + 0.45 * sin(t * 0.45 + dot(wxz, vec2(0.06, 0.045)));
               vec2 wind = vec2(0.86, 0.51) * (0.65 * sin(ph) + 0.35 * sin(ph * 2.3 + wxz.x * 1.1)) * gust;
-              vec2 tip = lean + wind * (0.20 * hB);
+              vec2 off = lean + wind * (0.22 * hB); // horizontal tip displacement in blocks
 
-              vec3 P;
-              float tf = 0.0;
-              if (vi == 0) {
-                  P = vec3(base2.x - side.x * wB * 0.5 * s, y - 0.03 * s, base2.y - side.y * wB * 0.5 * s);
-              } else if (vi == 1) {
-                  P = vec3(base2.x + side.x * wB * 0.5 * s, y - 0.03 * s, base2.y + side.y * wB * 0.5 * s);
-              } else {
-                  P = vec3(base2.x + tip.x * s, y + hB * s, base2.y + tip.y * s);
-                  tf = 1.0;
-              }
+              int row;
+              float sd;
+              if (full) { row = kRowFull[vi]; sd = kSideFull[vi]; } else { row = kRowSimple[vi]; sd = kSideSimple[vi]; }
+              float tt = row == 0 ? 0.0 : (row == 1 ? 0.55 : 1.0);
+              float wr = row == 0 ? 1.0 : (row == 1 ? 0.64 : 0.0);
+
+              // centre line: bends more towards the tip
+              vec2 hz = off * (tt * tt);
+              float hy = hB * (tt - 0.14 * tt * tt);
+              vec2 sideXZ = side * (sd * wr * wB * 0.5);
+              vec3 P = vec3(base2.x + (hz.x + sideXZ.x) * s, y - 0.03 * s + hy * s, base2.y + (hz.y + sideXZ.y) * s);
 
               vec4 wp = u_model * vec4(P, 1.0);
               mat4 pm = u_proj;
@@ -2625,9 +2733,14 @@ jobs:
               uvec2 lu = uvec2(round(a_light * 65535.0));
               v_lightUV = vec2(uvec2(lu.y >> 4u, lu.y) & uvec2(15u)) * 0.066666670143604278564453125;
 
+              // faux directional light on the blade's own normal gives every blade its own tone (reads as 3D)
+              vec3 tan3 = normalize(vec3(2.0 * off.x * tt, max(hB, 0.05) * (1.0 - 0.28 * tt), 2.0 * off.y * tt));
+              vec3 n = normalize(cross(vec3(side.x, 0.0, side.y), tan3));
+              float lit = 0.60 + 0.40 * abs(dot(n, normalize(vec3(0.35, 0.85, 0.40))));
               float variation = 0.84 + 0.32 * r2;
               v_color = c * 0.80 * variation;
-              v_t = tf;
+              v_lit = lit;
+              v_t = tt;
           }
           )GLSL";
 
@@ -2635,14 +2748,15 @@ jobs:
           precision highp float;
           in vec3 v_color;
           in float v_t;
+          in float v_lit;
           in vec2 v_lightUV;
           in vec4 v_fog;
           uniform sampler2D s_LightMapTexture;
           out vec4 o_color;
           void main() {
               vec3 lm = texture(s_LightMapTexture, v_lightUV).rgb;
-              float shade = mix(0.46, 1.20, v_t);
-              vec3 tipTint = mix(vec3(1.0), vec3(1.08, 1.05, 0.80), v_t);
+              float shade = mix(0.42, 1.18, v_t) * v_lit;
+              vec3 tipTint = mix(vec3(1.0), vec3(1.10, 1.06, 0.82), v_t * v_t);
               vec3 col = v_color * lm * shade * tipTint;
               o_color = vec4(mix(col, v_fog.rgb, v_fog.a), 1.0);
           }
@@ -2738,7 +2852,8 @@ jobs:
               const SourceAttrib *attrs[3] = {&in.pos, &in.color, &in.light};
               for (const SourceAttrib *a : attrs)
                   if (a->stride <= 0 || a->buffer == 0 || a->size <= 0) return false;
-              const int g = in.gridPerAxis < 1 ? 1 : (in.gridPerAxis > 6 ? 6 : in.gridPerAxis);
+              const int blades = in.bladeCount < 1 ? 1 : (in.bladeCount > 16 ? 16 : in.bladeCount);
+              const int verts = in.vertsPerBlade >= 9 ? 9 : 3;
 
               GLint prevVao = 0, prevProgram = 0, prevArray = 0;
               mApi.getIntegerv(kVertexArrayBinding, &prevVao);
@@ -2760,8 +2875,10 @@ jobs:
                   if (mU[uLightmap] >= 0) mApi.uniform1i(mU[uLightmap], in.lightmapUnit);
               }
               mApi.uniformMatrix4fv(mU[uModel], 1, 0, in.model);
-              const float bladeParams[4] = {in.time, static_cast<float>(g), in.heightScale, 0.0f};
+              const float bladeParams[4] = {in.time, static_cast<float>(blades), in.heightScale, static_cast<float>(verts)};
               mApi.uniform4fv(mU[uBlade], 1, bladeParams);
+              const float lodParams[4] = {in.fadeNear, in.fadeFar, 0.0f, 0.0f};
+              if (mU[uLod] >= 0) mApi.uniform4fv(mU[uLod], 1, lodParams);
 
               mApi.bindVertexArray(mVao);
               const uint32_t firstVertex = in.quadStart * 4u;
@@ -2784,7 +2901,7 @@ jobs:
               mApi.vertexAttribDivisor(5, 1);
 
               if (cull) mApi.disable(kCullFace);
-              mApi.drawArraysInstanced(kTriangles, 0, 3 * g * g, static_cast<GLsizei>(in.quadCount));
+              mApi.drawArraysInstanced(kTriangles, 0, verts * blades, static_cast<GLsizei>(in.quadCount));
               if (cull) mApi.enable(kCullFace);
 
               mApi.bindVertexArray(static_cast<GLuint>(prevVao));
