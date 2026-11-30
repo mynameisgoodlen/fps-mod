@@ -3533,7 +3533,11 @@ jobs:
           build/blade_shader_dump build/blade.vert build/blade.frag
           glslangValidator -S vert build/blade.vert
           glslangValidator -S frag build/blade.frag
-          grep -q "independently oriented tapered blade" build/blade.vert
+          # Assert features that are actually present in the emitted shader; avoid matching an outdated comment string.
+          grep -q "gl_VertexID" build/blade.vert
+          grep -q "clusterCenter" build/blade.vert
+          grep -q "lateralCurve" build/blade.vert
+          grep -q "kRowNear" build/blade.vert
           ls build/patched build/blade.vert build/blade.frag
 
       - name: Fetch the preloader SDK headers (pinned commit)
