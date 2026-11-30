@@ -4034,7 +4034,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses >/dev/null
+          # Feed license confirmations from a finite here-string. Avoid
+          # `yes | sdkmanager`: sdkmanager closes stdin after accepting the
+          # licenses, which makes `yes` report SIGPIPE under pipefail.
+          LICENSE_ANSWERS="$(printf 'y\n%.0s' {1..100})"
+          sdkmanager --licenses <<< "$LICENSE_ANSWERS" >/dev/null
           sdkmanager --install "platforms;android-$ANDROID_API" "ndk;$NDK_VERSION"
           SDK_ROOT="${ANDROID_SDK_ROOT:-}"
           if [[ -z "$SDK_ROOT" ]]; then SDK_ROOT="${ANDROID_HOME:-}"; fi
