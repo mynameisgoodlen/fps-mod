@@ -1,10 +1,10 @@
-name: Build Grassier Grass 1.8.0 - Ghost-Inspired Packed Terrain Draws
+name: Build Grassier Grass 2.2.1 - GPU Compaction Perlin Wind
 
 # ONE-FILE PROJECT: all mod code, shader patcher, tests, CMake and packager are
 # embedded below. Only the pinned LeviLauncher SDK and official game shader
 # reference are checked out as build inputs. No ZIP or loose source files needed.
 # Put this file at .github/workflows/build-grassier-grass.yml in a repository.
-# Run Actions -> Build Grassier Grass 1.8.0 - Ghost-Inspired Packed Terrain Draws.
+# Run Actions -> Build Grassier Grass 2.2.1 - GPU Compaction Perlin Wind.
 
 on:
   workflow_dispatch:
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p stub src/gl src/shader src/blade tests tools tests/host_stubs/pl/memory tests/host_stubs/pl/memory
+          mkdir -p stub src/gl src/shader src/blade tests tools tests/host_stubs/pl/memory
           cat > 'CMakeLists.txt' <<'GG_EMBEDDED_FILE_00'
           cmake_minimum_required(VERSION 3.22)
           project(grassier_grass LANGUAGES CXX)
@@ -67,7 +67,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "1.8.0-packed-terrain-draws")
+          set(MOD_VERSION "2.2.1-gpu-cull-perlin-wind-grass")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
           
@@ -167,40 +167,46 @@ jobs:
           }
           GG_EMBEDDED_FILE_01
           cat > 'README.md' <<'GG_EMBEDDED_FILE_02'
-          # Grassier Grass v1.8.0 — packed terrain draws + Ghost-inspired LOD
+          # Grassier Grass v2.2.1 — GPU-visible Bezier grass with procedural wind
           
-          Native C++ LeviLauncher mod for Minecraft Bedrock, targeting `armeabi-v7a`, Android API 29 and the pinned 32-bit preloader SDK.
+          This is a single-workflow ARMv7 LeviLauncher mod for Minecraft Bedrock. The GitHub Actions workflow embeds the complete C++/GLSL/test project in one YAML file.
           
-          ## What v1.8 changes
+          ## Rendering path
           
-          - Keeps the existing **48 / 40 / 28 / 16 / 8** chunk-distance blade policy for the user's 8-chunk render-distance test. The closest 16 blocks retain 48 blades per eligible grass block; more distant chunks use progressively smaller counts.
-          - Keeps the broad, curved 9-vertex / 21-index close-range leaf and a 7-vertex / 15-index far mesh. It does not reduce the near-field blade count.
-          - Compacts all accepted grass-top quads from a source terrain draw into one packed instance stream. The old renderer issued one instanced GPU draw for each contiguous grass run; the new renderer issues **one instanced indexed draw for the complete packed source draw**.
-          - Configures the packed instance attribute layout and divisors once in the VAO during initialization, rather than repeating those state calls for every grass batch.
-          - Adds interval metrics that separate actual grass GPU draws from the number of source runs merged into them. The next `performance-log.txt` should show `gpuGrassDraws`, `mergedSourceRuns`, `mergeRatio`, packed bytes and LOD usage.
-          - Logs the active GL vendor, renderer, GL version, GLSL version, and availability of compute/SSBO/indirect-draw entry points. This is a capability probe only: **the current build does not yet dispatch a compute shader**.
+          On an active GLES 3.1+ context with compute shaders, SSBOs and indirect drawing, the renderer uses four GPU stages:
           
-          ## Relationship to Ghost of Tsushima
+          1. **Candidate generation (cache miss only):** each accepted world-space grass-top quad produces stable blade records. The block seed comes from its absolute world XZ cell; a jittered, permuted 8x6 candidate lattice prevents LOD prefixes from leaving obvious holes. A jittered Voronoi field groups nearby blades and shares clump direction, height and tint while keeping per-blade variation.
+          2. **Visible-list compaction (each draw):** a compute shader checks every cached blade against a conservative sphere, the six current frustum planes and a 72-block radius. Surviving indices are appended with an atomic counter. The same pass samples a small two-channel Perlin wind texture once per surviving blade and writes its wind sample to a compact buffer.
+          3. **Indirect argument finalization:** a separate one-invocation compute shader copies the visible count into the indexed indirect command.
+          4. **Rendering:** one indirect indexed instanced draw per 4096-quad batch slice renders only surviving blades. The high LOD is a 15-vertex cubic-Bezier ribbon; other LOD tiers use the 7-vertex profile. The vertex shader reuses the per-blade wind result and adds a small tip flutter.
           
-          The useful transferable ideas are tile-oriented grass data, culling/LOD before submission, compact per-blade data, a small high-detail/low-detail mesh set, and very few instanced draws per tile. This build implements packed per-terrain-draw instance batches and two geometry LODs as a GLES 3.0-compatible step. It is not a port of Sucker Punch's compute-shader system: the game shader data is CPU-prefiltered, and the renderer still expands each blade in the vertex shader. A later compute path should only be enabled after the runtime log confirms an actual GLES 3.1+ context and all required entry points.
+          The raw blade-record cache is keyed by an order-independent hash of source quad data, LOD and height. Placement does not use camera position, camera direction or time. The visible compact list is deliberately rebuilt for the current view. The current 4096-quad processing slices are batch slices, **not persistent spatially resident world tiles**; a future revision can make tile residency and double-buffered streaming more complete.
           
-          ## Diagnostics
+          ## Wind and color
           
-          Every 10 seconds, `performance-log.txt` records average FPS, game GL draw counts, terrain hooks, actual grass GPU draws, merged source runs, merge ratio, grass quads, packed upload size, cache hit rate, scans, LOD distribution, sampled CPU hook time, mapping failures and shader fallbacks. GPU timer queries are not assumed available, so `gpuTimer=not-measured` remains explicit.
+          A 128x128 tileable RG8 texture contains a broad and a finer periodic Perlin layer. It is generated/uploaded once; the compute culling pass samples it once per surviving blade with explicit LOD and stores the sample for the vertex stage. Blade roots remain fixed and bending increases toward the tip. This is a procedural approximation of the shared, scrolling wind-field approach described publicly by Sucker Punch, not their proprietary wind implementation.
           
-          The `grassier-log.txt` startup section records GL vendor/renderer/version/GLSL and compute capability. The mere presence of an exported `glDispatchCompute` symbol does not prove the active EGL context supports GLES 3.1; the version string is checked as well.
+          The blade uses a restrained natural green gradient: natural mid-green roots, a richer meadow-green middle and a softer sunlit tip. Variation is clump-level and low amplitude. The gradient is calculated in the fragment shader; it adds no texture fetches and no extra geometry. The compute path also packs a normalized version of Minecraft’s original source vertex hue into an existing 32-bit field in the 64-byte blade record, preserving biome tint without increasing record size.
           
-          ## Build
+          ## Requested 8-chunk LOD
           
-          Use only `.github/workflows/build-grassier-grass.yml`. The workflow embeds the full source, headers, shader patcher, tests, CMake configuration and `.levipack` packaging. It checks out the pinned preloader SDK and RenderChunk shader reference repository as build inputs. The output is one ARMv7 `.levipack` containing `manifest.json` and the mod shared library.
+          - 0–16 blocks: 46 blades per eligible grass block
+          - 16–32 blocks: 30
+          - 32–48 blocks: 16
+          - 48–72 blocks: 8
+          - Beyond 72 blocks: 0
           
-          ## Test procedure
+          Chunk-section AABBs are rejected before source-buffer inspection. The compute path then performs per-blade frustum and distance rejection. The LOD policy is based on nearest horizontal distance to the 16x16 chunk-section bounds.
           
-          1. Install v1.8.0 and keep Minecraft render distance at **8 chunks**.
-          2. Use the same world, weather, camera direction and location as the v1.7 log test.
-          3. Wait at least 30 seconds so three 10-second measurements are written.
-          4. Send both logs. Compare `gpuGrassDraws` against `mergedSourceRuns`; the expected result is that the number of actual mod draw calls is close to the terrain-hook count, while many source runs are represented by each draw.
-          5. Compare FPS with the prior v1.7 run. This host build cannot guarantee 40 FPS or prove GPU execution time; POCO C3 testing is still required.
+          ## Ghost of Tsushima relation and limits
+          
+          The implementation adapts publicly described ideas from Eric Wohllaib's GDC talk: GPU candidate generation, Voronoi-style clumps, compact visible lists, indirect drawing, cubic-Bezier blades, high/low geometry and edge-on widening. The two-layer wind field is informed by Sucker Punch's published wind talk and PlayStation engineering article. It is **not** Sucker Punch source code, a 1:1 port, or a complete reproduction of their tile scheduler. Their original engine and code are proprietary. This project currently has no depth-pyramid occlusion, no PS4-style multi-tile asynchronous residency scheduler, no velocity-buffer integration, and no player/horse displacement field.
+          
+          ## Compatibility and validation
+          
+          The GPU path requires an actual GLES 3.1+ context and the needed SSBO/compute/indirect entry points; a GLES 3.0 instanced fallback remains. The workflow statically compiles C++, dumps all shader stages, validates them with `glslangValidator`, runs LOD/frustum/cache/wind/compaction regression tests, then builds an ARMv7 `.levipack`.
+          
+          A successful host build proves source compilation and static shader validation only. It does not prove the Bedrock hook captures the correct terrain quads, that the target driver's compute path executes correctly, or that FPS improves. Those require a device run on the POCO C3 with the mod's performance log. No 40 FPS guarantee is made.
           GG_EMBEDDED_FILE_02
           cat > 'stub/preloader_stub.cpp' <<'GG_EMBEDDED_FILE_03'
           // Link-time stand-in for the launcher's libpreloader.so. See CMakeLists.txt.
@@ -314,6 +320,7 @@ jobs:
           #include <dlfcn.h>
           #include <fstream>
           #include <functional>
+          #include <iterator>
           #include <memory>
           #include <limits>
           #include <mutex>
@@ -384,6 +391,8 @@ jobs:
               std::atomic<uint32_t> windowBladeRefused{0};
               std::atomic<uint32_t> windowBladePassSampleUs{0};
               std::atomic<uint32_t> windowBladePassSamples{0};
+              std::atomic<uint32_t> windowFrustumTests{0};
+              std::atomic<uint32_t> windowFrustumCulled{0};
           } gStats;
           
           // ---------------------------------------------------------------------------
@@ -709,6 +718,10 @@ jobs:
           void drawArraysDetour(GLenum mode, GLint first, GLsizei count);
           void drawArraysInstancedDetour(GLenum mode, GLint first, GLsizei count, GLsizei instances);
           void drawElementsInstancedDetour(GLenum mode, GLsizei count, GLenum type, const void *indices, GLsizei instances);
+          void flushFrameGrassBatch();
+          void clearFrameGrassBatch();
+          bool hasPendingFrameGrassBatch();
+          bool isTrackedTerrainProgram(GLuint program);
           void drawRangeElementsDetour(GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const void *indices);
           void bufferDataDetour(GLenum target, intptr_t size, const void *data, GLenum usage);
           void bufferSubDataDetour(GLenum target, intptr_t offset, intptr_t size, const void *data);
@@ -884,6 +897,7 @@ jobs:
                   void *ctx = gEglGetCurrentContext();
                   if (ctx && ctx != gMainContext) {
                       if (gMainContext != nullptr) {
+                          clearFrameGrassBatch();
                           clearQuadRangeCache();
                           {
                               std::lock_guard<std::mutex> lock(gPersistentEboMutex);
@@ -908,6 +922,10 @@ jobs:
                       gMainContext = ctx;
                   }
               }
+              // Fallback flush for renderers which do not switch GL programs after their
+              // final terrain draw. The normal path flushes earlier on the first non-terrain
+              // program so the GUI is not drawn underneath the grass.
+              flushFrameGrassBatch();
               GrassierGrassMod::instance().onPresent();
               const auto orig = fn<EglSwapBuffersFn>(gOrigSwapBuffers);
               return orig ? orig(display, surface) : kEglFalse;
@@ -1107,10 +1125,20 @@ jobs:
               gStats.programsPatched.fetch_add(1, std::memory_order_relaxed);
           }
           
+          bool isTrackedTerrainProgram(GLuint program) {
+              if (program == 0) return false;
+              std::lock_guard<std::mutex> lock(gMutex);
+              return gProgs.find(program) != gProgs.end();
+          }
+          
           void useProgramDetour(GLuint program) {
               NestGuard nestGuard;
               const auto orig = fn<UseProgramFn>(selectOrig(gEglUseProgram, gOrigUseProgram));
               if (!orig) return;
+              // A switch away from any tracked RenderChunk program is the natural end of
+              // the terrain tile pass. Flush all queued chunks before the game binds its
+              // entity/UI shader; the depth buffer is still the world's depth buffer.
+              if (program != tCurrentId && hasPendingFrameGrassBatch() && !isTrackedTerrainProgram(program)) flushFrameGrassBatch();
               orig(program);
               if (gCalls[kCallUse].fetch_add(1, std::memory_order_relaxed) == 0) diag("first glUseProgram call seen");
           
@@ -1208,6 +1236,177 @@ jobs:
           enum class BladeState { Unknown, Ready, Failed };
           BladeState gBladeState = BladeState::Unknown; // render thread only
           
+          
+          // Frame-level tile collector: terrain hooks contribute world-space grass
+          // instances, then a program transition out of RenderChunk flushes at most one
+          // instanced draw per LOD tier. This avoids one GPU submission per RenderChunk
+          // draw while preserving the terrain depth buffer and draw ordering.
+          struct FrameGrassBatch {
+              bool initialized = false;
+              uint32_t frameId = kNoFrame;
+              std::array<std::vector<blade::PackedGrassQuad>, 5> lodQuads;
+              float identity[16]{};
+              float view[16]{}, proj[16]{}, sub[4]{}, fogCtl[4]{}, meshCtx[4]{};
+              float viewPosTime[4]{}, fogAlpha[4]{}, fogColor[4]{};
+              GLuint restoreProgram = 0;
+              int lightmapUnit = 0;
+              float time = 0.0f;
+              float heightScale = 1.05f;
+          };
+          thread_local FrameGrassBatch tFrameGrassBatch;
+          
+          bool hasPendingFrameGrassBatch() {
+              if (!tFrameGrassBatch.initialized) return false;
+              for (const auto &items : tFrameGrassBatch.lodQuads) if (!items.empty()) return true;
+              return false;
+          }
+          
+          constexpr int kBatchLodCounts[5] = {46, 30, 16, 8, 0};
+          
+          bool sameArray(const float *a, const float *b, size_t count) {
+              return std::memcmp(a, b, count * sizeof(float)) == 0;
+          }
+          
+          bool frameBatchMatches(const FrameGrassBatch &batch, const blade::DrawInput &in) {
+              return batch.initialized && batch.frameId == in.frameId &&
+                     sameArray(batch.view, in.view, 16) &&
+                     sameArray(batch.proj, in.proj, 16) &&
+                     sameArray(batch.sub, in.subPixel, 4) &&
+                     sameArray(batch.fogCtl, in.fogCtl, 4) &&
+                     sameArray(batch.meshCtx, in.meshCtx, 4) &&
+                     sameArray(batch.viewPosTime, in.viewPosTime, 4) &&
+                     sameArray(batch.fogAlpha, in.fogAlpha, 4) &&
+                     sameArray(batch.fogColor, in.fogColor, 4) &&
+                     batch.lightmapUnit == in.lightmapUnit &&
+                     batch.time == in.time && batch.heightScale == in.heightScale;
+          }
+          
+          void clearFrameGrassBatch() {
+              tFrameGrassBatch.initialized = false;
+              tFrameGrassBatch.frameId = kNoFrame;
+              tFrameGrassBatch.restoreProgram = 0;
+              for (auto &items : tFrameGrassBatch.lodQuads) items.clear();
+          }
+          
+          void flushFrameGrassBatch() {
+              FrameGrassBatch &batch = tFrameGrassBatch;
+              if (!batch.initialized) return;
+              if (gBladeState != BladeState::Ready) {
+                  clearFrameGrassBatch();
+                  return;
+              }
+          
+              for (size_t lod = 0; lod < batch.lodQuads.size(); ++lod) {
+                  auto &items = batch.lodQuads[lod];
+                  if (items.empty()) continue;
+          
+                  blade::DrawInput draw;
+                  draw.packedQuads = items.data();
+                  draw.packedQuadCount = static_cast<uint32_t>(items.size());
+                  draw.restoreProgram = batch.restoreProgram;
+                  draw.model = batch.identity;
+                  draw.view = batch.view;
+                  draw.proj = batch.proj;
+                  draw.subPixel = batch.sub;
+                  draw.fogCtl = batch.fogCtl;
+                  draw.meshCtx = batch.meshCtx;
+                  draw.viewPosTime = batch.viewPosTime;
+                  draw.fogAlpha = batch.fogAlpha;
+                  draw.fogColor = batch.fogColor;
+                  draw.lightmapUnit = batch.lightmapUnit;
+                  draw.time = batch.time;
+                  draw.bladeCount = kBatchLodCounts[lod];
+                  draw.heightScale = batch.heightScale;
+                  draw.frameId = batch.frameId;
+          
+                  if (gBlade.draw(draw)) {
+                      gStats.bladeDraws.fetch_add(1, std::memory_order_relaxed);
+                      gStats.bladeQuads.fetch_add(draw.packedQuadCount, std::memory_order_relaxed);
+                      gStats.windowBladeBatches.fetch_add(1, std::memory_order_relaxed);
+                  } else {
+                      gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
+                      gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
+                  }
+              }
+          
+              clearFrameGrassBatch();
+          }
+          
+          void queueFrameGrassBatch(const blade::DrawInput &source,
+                                    const std::vector<blade::PackedGrassQuad> &sourceQuads,
+                                    uint32_t sourceRuns) {
+              if (!source.model || sourceQuads.empty()) return;
+              FrameGrassBatch &batch = tFrameGrassBatch;
+              if (batch.initialized && !frameBatchMatches(batch, source)) {
+                  // The current terrain program is active now. Restore that program after
+                  // flushing any older snapshot, then collect this draw in a new batch.
+                  batch.restoreProgram = source.restoreProgram;
+                  flushFrameGrassBatch();
+              }
+          
+              if (!batch.initialized) {
+                  batch.initialized = true;
+                  batch.frameId = source.frameId;
+                  std::fill(std::begin(batch.identity), std::end(batch.identity), 0.0f);
+                  batch.identity[0] = batch.identity[5] = batch.identity[10] = batch.identity[15] = 1.0f;
+                  std::memcpy(batch.view, source.view, sizeof(batch.view));
+                  std::memcpy(batch.proj, source.proj, sizeof(batch.proj));
+                  std::memcpy(batch.sub, source.subPixel, sizeof(batch.sub));
+                  std::memcpy(batch.fogCtl, source.fogCtl, sizeof(batch.fogCtl));
+                  std::memcpy(batch.meshCtx, source.meshCtx, sizeof(batch.meshCtx));
+                  std::memcpy(batch.viewPosTime, source.viewPosTime, sizeof(batch.viewPosTime));
+                  std::memcpy(batch.fogAlpha, source.fogAlpha, sizeof(batch.fogAlpha));
+                  std::memcpy(batch.fogColor, source.fogColor, sizeof(batch.fogColor));
+                  batch.lightmapUnit = source.lightmapUnit;
+                  batch.time = source.time;
+                  batch.heightScale = source.heightScale;
+              }
+              // This is the program bound by the most recent terrain draw; the flush is
+              // invoked before the game switches to its next (non-terrain) program.
+              batch.restoreProgram = source.restoreProgram;
+          
+              int lodBladeCount = blade::bladeCountForChunkBounds(source.model, source.viewPosTime);
+              if (lodBladeCount <= 0) return; // beyond 72 blocks: no grass work or GPU draw
+              size_t lodIndex = 0;
+              while (lodIndex + 1 < std::size(kBatchLodCounts) &&
+                     kBatchLodCounts[lodIndex] != lodBladeCount) {
+                  ++lodIndex;
+              }
+          
+              auto &target = batch.lodQuads[lodIndex];
+              const size_t required = target.size() + sourceQuads.size();
+              if (required > target.capacity()) {
+                  const size_t grown = std::max(required, std::max<size_t>(256, target.capacity() * 2));
+                  target.reserve(grown);
+              }
+          
+              const float *m = source.model;
+              for (const auto &local : sourceQuads) {
+                  blade::PackedGrassQuad world = local;
+                  for (int corner = 0; corner < 4; ++corner) {
+                      const float x = local.positions[corner][0];
+                      const float y = local.positions[corner][1];
+                      const float z = local.positions[corner][2];
+                      const float wx = m[0] * x + m[4] * y + m[8] * z + m[12];
+                      const float wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+                      const float wz = m[2] * x + m[6] * y + m[10] * z + m[14];
+                      const float ww = m[3] * x + m[7] * y + m[11] * z + m[15];
+                      const float invW = (std::fabs(ww) > 1.0e-6f) ? (1.0f / ww) : 1.0f;
+                      world.positions[corner][0] = wx * invW;
+                      world.positions[corner][1] = wy * invW;
+                      world.positions[corner][2] = wz * invW;
+                  }
+                  target.push_back(world);
+              }
+          
+              gStats.windowGrassSourceRuns.fetch_add(sourceRuns, std::memory_order_relaxed);
+              gStats.windowGrassPackedBytes.fetch_add(
+                  static_cast<uint32_t>(sourceQuads.size() * sizeof(blade::PackedGrassQuad)),
+                  std::memory_order_relaxed);
+              gStats.windowGrassSourceQuads.fetch_add(static_cast<uint32_t>(sourceQuads.size()),
+                                                      std::memory_order_relaxed);
+          }
+          
           using GetAttribLocationFn = GLint (*)(GLuint, const GLchar *);
           using GetVertexAttribivFn = void (*)(GLuint, GLenum, GLint *);
           using GetVertexAttribPointervFn = void (*)(GLuint, GLenum, void **);
@@ -1260,6 +1459,12 @@ jobs:
               plain(gBladeApi.uniform1i, "glUniform1i");
               plain(gBladeApi.uniform4fv, "glUniform4fv");
               plain(gBladeApi.uniformMatrix4fv, "glUniformMatrix4fv");
+              plain(gBladeApi.genTextures, "glGenTextures");
+              plain(gBladeApi.deleteTextures, "glDeleteTextures");
+              plain(gBladeApi.activeTexture, "glActiveTexture");
+              plain(gBladeApi.bindTexture, "glBindTexture");
+              plain(gBladeApi.texImage2D, "glTexImage2D");
+              plain(gBladeApi.texParameteri, "glTexParameteri");
               plain(gBladeApi.genVertexArrays, "glGenVertexArrays");
               plain(gBladeApi.deleteVertexArrays, "glDeleteVertexArrays");
               plain(gBladeApi.bindVertexArray, "glBindVertexArray");
@@ -1276,6 +1481,11 @@ jobs:
               plain(gBladeApi.enable, "glEnable");
               plain(gBladeApi.disable, "glDisable");
               plain(gBladeApi.getError, "glGetError");
+              plain(gBladeApi.bindBufferBase, "glBindBufferBase");
+              plain(gBladeApi.dispatchCompute, "glDispatchCompute");
+              plain(gBladeApi.memoryBarrier, "glMemoryBarrier");
+              plain(gBladeApi.drawElementsIndirect, "glDrawElementsIndirect");
+              plain(gBladeApi.getIntegeri_v, "glGetIntegeri_v");
               plain(gGetAttribLocation, "glGetAttribLocation");
               plain(gGetVertexAttribiv, "glGetVertexAttribiv");
               plain(gGetVertexAttribPointerv, "glGetVertexAttribPointerv");
@@ -1307,18 +1517,18 @@ jobs:
                   minor = 0;
               }
               const bool gles31 = major > 3 || (major == 3 && minor >= 1);
-              const bool computeReady = gles31 && gDispatchComputeProc && gMemoryBarrierProc &&
-                                        gBindBufferBaseProc && gDrawElementsIndirectProc;
+              const bool computeReady = gles31 && gBladeApi.computeComplete();
               char buf[1400];
               std::snprintf(buf, sizeof(buf),
                             "GL_CONTEXT vendor=%.220s renderer=%.280s version=%.220s glsl=%.180s | "
-                            "computeApi=%s dispatch=%s barrier=%s ssboBinding=%s indirectDraw=%s | "
-                            "Ghost-style compute path=%s (capability only; not enabled in this build)",
+                            "computeApi=%s dispatch=%s barrier=%s ssboBinding=%s indirectDraw=%s indexedBindingQuery=%s | "
+                            "Ghost-inspired GPU generation capability=%s (renderer shader test follows)",
                             glString(0x1F00u /*GL_VENDOR*/), glString(0x1F01u /*GL_RENDERER*/), version,
                             glString(0x8B8Cu /*GL_SHADING_LANGUAGE_VERSION*/),
                             gles31 ? "GLES31+" : "below-GLES31-or-unparsed",
                             gDispatchComputeProc ? "yes" : "no", gMemoryBarrierProc ? "yes" : "no",
                             gBindBufferBaseProc ? "yes" : "no", gDrawElementsIndirectProc ? "yes" : "no",
+                            gBladeApi.getIntegeri_v ? "yes" : "no",
                             computeReady ? "available" : "unavailable");
               diag(buf);
           }
@@ -1342,7 +1552,9 @@ jobs:
                   err = "GL entry points missing";
               } else if (gBlade.init(gBladeApi, err)) {
                   gBladeState = BladeState::Ready;
-                  diag("blade renderer ready (shaders compiled and linked)");
+                  diag(std::string("blade renderer ready; GPU generated/cache path=") +
+                       (gBlade.computeReady() ? "enabled" : "fallback") +
+                       (gBlade.computeError().empty() ? "" : ("; reason: " + gBlade.computeError())));
                   return true;
               }
               gBladeState = BladeState::Failed;
@@ -1946,6 +2158,14 @@ jobs:
                   if (rec.locFogAlpha >= 0) gGetUniformfv(rec.id, rec.locFogAlpha, rec.fogAlpha);
               }
           
+              // Conservative chunk-section frustum test happens before source VBO/EBO
+              // inspection. Entire off-screen sections do not scan, pack, or submit grass.
+              gStats.windowFrustumTests.fetch_add(1, std::memory_order_relaxed);
+              if (!blade::chunkAabbVisibleInFrustum(model, rec.viewMat, rec.proj)) {
+                  gStats.windowFrustumCulled.fetch_add(1, std::memory_order_relaxed);
+                  return;
+              }
+          
               blade::SourceAttrib pos, color, light;
               if (!queryAttrib(rec.aPos, pos) || !queryAttrib(rec.aColor, color) || !queryAttrib(rec.aLight, light)) {
                   gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
@@ -1983,29 +2203,7 @@ jobs:
               in.heightScale = std::clamp(gSettings.height.load(std::memory_order_relaxed), 0.2f, 1.4f);
               in.frameId = frame;
           
-              static uint32_t logged = 0;
-              if (logged < 6) {
-                  ++logged;
-                  char buf[400];
-                  std::snprintf(buf, sizeof(buf),
-                                "tile-packed grass draw #%u: eligibleQuads=%u sourceRuns=%u mergedInto=1 | model origin %.1f %.1f %.1f",
-                                logged, in.packedQuadCount, sourceRuns, model[12], model[13], model[14]);
-                  diag(buf);
-              }
-          
-              if (gBlade.draw(in)) {
-                  // One actual GPU draw now covers every disjoint run from this terrain
-                  // hook. Keep the former run count as a metric to quantify merged work.
-                  gStats.bladeDraws.fetch_add(1, std::memory_order_relaxed);
-                  gStats.bladeQuads.fetch_add(in.packedQuadCount, std::memory_order_relaxed);
-                  gStats.windowBladeBatches.fetch_add(1, std::memory_order_relaxed);
-                  gStats.windowGrassSourceRuns.fetch_add(sourceRuns, std::memory_order_relaxed);
-                  gStats.windowGrassPackedBytes.fetch_add(static_cast<uint32_t>(in.packedQuadCount * sizeof(blade::PackedGrassQuad)), std::memory_order_relaxed);
-                  gStats.windowGrassSourceQuads.fetch_add(in.packedQuadCount, std::memory_order_relaxed);
-              } else {
-                  gStats.windowBladeRefused.fetch_add(1, std::memory_order_relaxed);
-                  gStats.bladeRefused.fetch_add(1, std::memory_order_relaxed);
-              }
+              queueFrameGrassBatch(in, *packedQuads, sourceRuns);
           }
           
           // Add the individual 3D blade pass after the game's terrain draw; legacy shell mode remains disabled.
@@ -2183,7 +2381,7 @@ jobs:
               // corresponds to one gameplay session rather than mixing old runs.
               for (const auto &dir : usable) {
                   std::ofstream perf(dir / "performance-log.txt", std::ios::out | std::ios::trunc | std::ios::binary);
-                  if (perf) perf << "Grassier Grass v1.8 performance log\n";
+                  if (perf) perf << "Grassier Grass v2.2.1 performance log\n";
               }
               diag("---- Grassier Grass log start ----");
               diag("performance telemetry will be appended every 10 seconds to performance-log.txt");
@@ -2541,6 +2739,7 @@ jobs:
                       lastStatsFrame = frame;
           
                       const blade::LodStats lod = blade::takeLodStats();
+                      const blade::ComputeCacheStats compute = blade::takeComputeCacheStats();
                       // Reuse the GL hook counters already maintained by the mod instead
                       // of adding another atomic increment to every game draw call.
                       static thread_local uint32_t lastDrawElements = 0;
@@ -2570,6 +2769,9 @@ jobs:
                       const uint32_t eligibleQuads = gStats.windowEligibleGrassQuads.exchange(0, std::memory_order_relaxed);
                       const uint32_t mapFailures = gStats.windowMapFailures.exchange(0, std::memory_order_relaxed);
                       const uint32_t refused = gStats.windowBladeRefused.exchange(0, std::memory_order_relaxed);
+                      const uint32_t frustumTests = gStats.windowFrustumTests.exchange(0, std::memory_order_relaxed);
+                      const uint32_t frustumCulled = gStats.windowFrustumCulled.exchange(0, std::memory_order_relaxed);
+                      const double frustumCullPercent = frustumTests ? (100.0 * frustumCulled / frustumTests) : 0.0;
                       const uint32_t sampleUs = gStats.windowBladePassSampleUs.exchange(0, std::memory_order_relaxed);
                       const uint32_t sampleCount = gStats.windowBladePassSamples.exchange(0, std::memory_order_relaxed);
                       const uint32_t cacheTotal = cacheHits + cacheMisses;
@@ -2584,13 +2786,17 @@ jobs:
                       char buf[1500];
                       const char *bladeState = gBladeState == BladeState::Ready ? "ready" : (gBladeState == BladeState::Failed ? "FAILED" : "not started");
                       std::snprintf(buf, sizeof(buf),
-                          "PERF v1.8 window=%.1fs frames=%u avgFPS=%.2f | GLdraw elements=%u arrays=%u elementsInstanced=%u range=%u arraysInstanced=%u | "
+                          "PERF v2.2 window=%.1fs frames=%u avgFPS=%.2f | GLdraw elements=%u arrays=%u elementsInstanced=%u range=%u arraysInstanced=%u | "
                           "grass terrainHooks=%u gpuGrassDraws=%u mergedSourceRuns=%u mergeRatio=%.1fx grassQuads=%u newlyClassifiedGrassQuads=%u avgQuadsPerDraw=%.1f packed=%.1fKiB scannedQuads=%u | "
-                          "cache hit=%u miss=%u hitRate=%.1f%% entries=%zu | LOD chunkDraws[48=%u,40=%u,28=%u,16=%u,8=%u] | "
+                          "cache hit=%u miss=%u hitRate=%.1f%% entries=%zu | LOD bucketDraws[46=%u,30=%u,16=%u,8=%u,0=%u] | "
+                          "frustum tested=%u culled=%u culledPct=%.1f%% | gpuBladeCache hit=%u miss=%u generateDispatch=%u cullDispatch=%u candidatesTested=%u indirectDraw=%u | "
                           "sampledBladePassCPU avg=%.1fus n=%u gpuTimer=not-measured mapFailures=%u bladeRefused=%u shaderFallbacks=%u bladeRenderer=%s",
                           intervalSeconds, intervalFrames, averageFps, drawElements, drawArrays, drawInstanced, drawRange, drawArraysInstanced,
                           terrainHooks, gpuGrassDraws, mergedSourceRuns, mergedRunsPerDraw, sourceQuads, eligibleQuads, grassQuadsPerDraw, packedKiB, scannedQuads,
-                          cacheHits, cacheMisses, cacheHitPercent, cacheEntries, lod.chunks48, lod.chunks40, lod.chunks28, lod.chunks16, lod.chunks8,
+                          cacheHits, cacheMisses, cacheHitPercent, cacheEntries, lod.chunks46, lod.chunks30, lod.chunks16, lod.chunks8, lod.chunks0,
+                          frustumTests, frustumCulled, frustumCullPercent,
+                          compute.hits, compute.misses, compute.dispatches, compute.cullDispatches,
+                          compute.candidatesTested, compute.indirectDraws,
                           sampledCpuAverageUs, sampleCount, mapFailures, refused,
                           gStats.compileFallback.load() + gStats.linkFallback.load(), bladeState);
                       performanceLine(buf);
@@ -3258,15 +3464,17 @@ jobs:
           cat > 'src/blade/BladeRenderer.h' <<'GG_EMBEDDED_FILE_10'
           #pragma once
           
-          // GPU-generated volumetric grass. One source terrain quad is one instance;
-          // a small static index buffer describes each curved leaf with five unique
-          // vertices and three triangles. The same 48 blade IDs are used at all times.
+          // GPU-generated volumetric grass. One source terrain quad yields deterministic
+          // grass candidates; GLES 3.1+ computes compact per-blade records and draws them
+          // indirectly. The legacy path remains available as a capability fallback.
           
           #include "../gl/GlTypes.h"
           
+          #include <array>
           #include <cstddef>
           #include <cstdint>
           #include <string>
+          #include <vector>
           
           namespace gg::blade {
           
@@ -3290,6 +3498,12 @@ jobs:
               void (*uniform1i)(GLint, GLint) = nullptr;
               void (*uniform4fv)(GLint, GLsizei, const GLfloat *) = nullptr;
               void (*uniformMatrix4fv)(GLint, GLsizei, GLboolean, const GLfloat *) = nullptr;
+              void (*genTextures)(GLsizei, GLuint *) = nullptr;
+              void (*deleteTextures)(GLsizei, const GLuint *) = nullptr;
+              void (*activeTexture)(GLenum) = nullptr;
+              void (*bindTexture)(GLenum, GLuint) = nullptr;
+              void (*texImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) = nullptr;
+              void (*texParameteri)(GLenum, GLenum, GLint) = nullptr;
               void (*genVertexArrays)(GLsizei, GLuint *) = nullptr;
               void (*deleteVertexArrays)(GLsizei, const GLuint *) = nullptr;
               void (*bindVertexArray)(GLuint) = nullptr;
@@ -3306,8 +3520,15 @@ jobs:
               void (*enable)(GLenum) = nullptr;
               void (*disable)(GLenum) = nullptr;
               GLenum (*getError)() = nullptr;
+              // Optional GLES 3.1+ path: GPU-generated per-blade records + indirect draw.
+              void (*bindBufferBase)(GLenum, GLuint, GLuint) = nullptr;
+              void (*dispatchCompute)(GLuint, GLuint, GLuint) = nullptr;
+              void (*memoryBarrier)(GLbitfield) = nullptr;
+              void (*drawElementsIndirect)(GLenum, GLenum, const void *) = nullptr;
+              void (*getIntegeri_v)(GLenum, GLuint, GLint *) = nullptr;
           
               bool complete() const;
+              bool computeComplete() const;
           };
           
           struct SourceAttrib {
@@ -3344,8 +3565,8 @@ jobs:
               const float *fogColor = nullptr;
               int lightmapUnit = 1;
               float time = 0.0f;
-              int bladeCount = 48; // maximum / near-field blade count
-              int vertsPerBlade = 9; // nine unique indexed vertices; twenty-one indices form four curved sections
+              int bladeCount = 46; // blade count already selected for this LOD batch
+              int vertsPerBlade = 15; // high-detail cubic-Bezier leaf topology
               float fadeNear = 16.0f; // chunk-AABB distance at which far LOD begins
               float fadeFar = 72.0f;  // beyond this distance the 8-blade far LOD is used
               float heightScale = 1.05f;
@@ -3354,38 +3575,89 @@ jobs:
           
           // Chunk-level LOD counters collected over the last diagnostics interval.
           struct LodStats {
-              uint32_t chunks48 = 0;
-              uint32_t chunks40 = 0;
-              uint32_t chunks28 = 0;
+              uint32_t chunks46 = 0;
+              uint32_t chunks30 = 0;
               uint32_t chunks16 = 0;
               uint32_t chunks8 = 0;
+              uint32_t chunks0 = 0;
           };
           
-          // Stable distance LOD policy, exposed for host regression tests.
-          // distanceSquared is horizontal distance from the camera to the nearest point
-          // outside the rendered 16x16 chunk's XZ bounds.
+          // Stable distance LOD policy and conservative 16x16x16 RenderChunk culling.
+          // The culling AABB is padded for blade lean/height and evaluated in the actual
+          // camera clip space (proj * view * model), not screen-space heuristics.
           int bladeCountForDistanceSquared(float distanceSquared) noexcept;
+          int bladeCountForChunkBounds(const float model[16], const float camera[4]) noexcept;
+          bool chunkAabbVisibleInFrustum(const float model[16], const float view[16], const float proj[16]) noexcept;
           LodStats takeLodStats() noexcept;
+          
+          struct ComputeCacheStats {
+              uint32_t hits = 0;
+              uint32_t misses = 0;
+              uint32_t dispatches = 0;
+              uint32_t indirectDraws = 0;
+              uint32_t cullDispatches = 0;
+              uint32_t candidatesTested = 0;
+          };
+          ComputeCacheStats takeComputeCacheStats() noexcept;
           
           class BladeRenderer {
           public:
               bool init(const GlApi &api, std::string &error);
               bool ready() const { return mProgram != 0 && mBladeIndexBufferHigh != 0 && mBladeIndexBufferLow != 0 && mPackedInstanceBuffer != 0; }
-              // One packed chunk/terrain batch -> one instanced indexed GPU draw.
+              bool computeReady() const { return mComputeReady; }
+              const std::string &computeError() const { return mComputeError; }
+              // GPU compute expands packed terrain quads into compact, cached per-blade
+              // records. Chunk AABBs are culled before source-buffer inspection; generated
+              // records persist across frames and wind is animated in the vertex shader.
+              // The original attribute-driven path remains as a capability fallback.
               bool draw(const DrawInput &in);
               void shutdown();
           
               static const char *vertexSource();
               static const char *fragmentSource();
+              static const char *computeSource();
+              static const char *computeVertexSource();
+              static const char *computeFragmentSource();
+              static const char *computeCullSource();
+              static const char *computeFinalizeSource();
           
           private:
+              bool drawCompute(const DrawInput &in);
               GlApi mApi;
               GLuint mProgram = 0;
               GLuint mVao = 0;
               GLuint mBladeIndexBufferHigh = 0;
               GLuint mBladeIndexBufferLow = 0;
               GLuint mPackedInstanceBuffer = 0;
+              GLuint mComputeProgram = 0;
+              GLuint mComputeRenderProgram = 0;
+              GLuint mComputeCullProgram = 0;
+              GLuint mComputeFinalizeProgram = 0;
+              GLuint mWindNoiseTexture = 0;
+              bool mComputeReady = false;
+              std::string mComputeError;
               GLint mU[16] = {};
+              GLint mComputeParamsLoc = -1;
+              GLint mComputeWindLoc = -1;
+              GLint mCullPlanesLoc = -1;
+              GLint mCullCameraFarLoc = -1;
+              GLint mCullWindLoc = -1;
+              GLint mCullParamsLoc = -1;
+              GLint mCullWindSamplerLoc = -1;
+              GLint mCullWindEnabledLoc = -1;
+              GLint mFinalizeIndexCountLoc = -1;
+              GLint mComputeRenderU[16] = {};
+              struct ComputeTileCache {
+                  GLuint outputBuffer = 0;        // immutable generated blade records
+                  GLuint visibleIndexBuffer = 0;  // compact per-frame list of visible record indices
+                  GLuint visibleWindBuffer = 0;   // per-frame wind sample, one vec4 per visible blade
+                  GLuint counterBuffer = 0;       // atomic visible count
+                  GLuint indirectBuffer = 0;     // finalized indirect draw arguments
+                  uint64_t contentHash = 0;
+                  uint32_t quadCount = 0;
+                  bool valid = false;
+              };
+              std::array<std::vector<ComputeTileCache>, 4> mComputeCaches;
               uint32_t mFrameUploaded = 0xFFFFFFFFu;
           };
           
@@ -3397,6 +3669,7 @@ jobs:
           #include <algorithm>
           #include <array>
           #include <atomic>
+          #include <cstring>
           #include <cmath>
           #include <cstddef>
           #include <cstdint>
@@ -3407,6 +3680,28 @@ jobs:
           namespace {
           
           constexpr GLenum kArrayBuffer = 0x8892;
+          constexpr GLenum kShaderStorageBuffer = 0x90D2;
+          constexpr GLenum kShaderStorageBufferBinding = 0x90D3;
+          constexpr GLenum kDrawIndirectBuffer = 0x8F3F;
+          constexpr GLenum kDrawIndirectBufferBinding = 0x8F43;
+          constexpr GLenum kCurrentProgram = 0x8B8D;
+          constexpr GLenum kShaderStorageBarrierBit = 0x00002000;
+          constexpr GLenum kCommandBarrierBit = 0x00000040;
+          constexpr GLenum kTexture2D = 0x0DE1;
+          constexpr GLenum kTexture0 = 0x84C0;
+          constexpr GLenum kActiveTexture = 0x84E0;
+          constexpr GLenum kTextureBinding2D = 0x8069;
+          constexpr GLenum kTextureMinFilter = 0x2801;
+          constexpr GLenum kTextureMagFilter = 0x2800;
+          constexpr GLenum kTextureWrapS = 0x2802;
+          constexpr GLenum kTextureWrapT = 0x2803;
+          constexpr GLenum kLinear = 0x2601;
+          constexpr GLenum kRepeat = 0x2901;
+          constexpr GLenum kRg8 = 0x822B;
+          constexpr GLenum kRg = 0x8227;
+          constexpr GLenum kUnsignedByte = 0x1401;
+          constexpr GLuint kWindTextureUnit = 3;
+          constexpr GLenum kDynamicDraw = 0x88E8;
           constexpr GLenum kElementArrayBuffer = 0x8893;
           constexpr GLenum kArrayBufferBinding = 0x8894;
           constexpr GLenum kVertexArrayBinding = 0x85B5;
@@ -3416,19 +3711,119 @@ jobs:
           constexpr GLenum kStaticDraw = 0x88E4;
           constexpr GLenum kStreamDraw = 0x88E0;
           constexpr GLenum kVertexShader = 0x8B31;
+          constexpr GLenum kComputeShader = 0x91B9;
           constexpr GLenum kFragmentShader = 0x8B30;
           constexpr GLenum kCompileStatus = 0x8B81;
           constexpr GLenum kLinkStatus = 0x8B82;
           constexpr int kBladeCount = 48;
-          constexpr int kHighVerticesPerBlade = 9;
-          constexpr int kHighIndicesPerBlade = 21;
+          constexpr int kHighVerticesPerBlade = 15;
+          constexpr int kHighIndicesPerBlade = 39;
           constexpr int kLowVerticesPerBlade = 7;
           constexpr int kLowIndicesPerBlade = 15;
-          std::atomic<uint32_t> gLod48Chunks{0};
-          std::atomic<uint32_t> gLod40Chunks{0};
-          std::atomic<uint32_t> gLod28Chunks{0};
+          std::atomic<uint32_t> gLod46Chunks{0};
+          std::atomic<uint32_t> gLod30Chunks{0};
           std::atomic<uint32_t> gLod16Chunks{0};
           std::atomic<uint32_t> gLod8Chunks{0};
+          std::atomic<uint32_t> gLod0Chunks{0};
+          
+          struct alignas(16) GpuBladeData {
+              float rootHeight[4];
+              float directionWidthPhase[4];
+              float shape[4];
+              float lightUv[2];
+              float colorVariation;
+              uint32_t packedHue;
+          };
+          static_assert(sizeof(GpuBladeData) == 64);
+          static_assert(offsetof(GpuBladeData, lightUv) == 48);
+          static_assert(offsetof(GpuBladeData, colorVariation) == 56);
+          static_assert(offsetof(GpuBladeData, packedHue) == 60);
+          constexpr uint32_t kComputeMaxQuadsPerTile = 4096u;
+          
+          uint32_t noiseHashCell(int x, int y) noexcept {
+              uint32_t v = static_cast<uint32_t>(x) * 0x8DA6B343u ^
+                           static_cast<uint32_t>(y) * 0xD8163841u ^ 0xCB1AB31Fu;
+              uint32_t state = v * 747796405u + 2891336453u;
+              uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+              return (word >> 22u) ^ word;
+          }
+          
+          float gradientNoise2D(float x, float y, int period) noexcept {
+              const int ix = static_cast<int>(std::floor(x));
+              const int iy = static_cast<int>(std::floor(y));
+              const float fx = x - static_cast<float>(ix);
+              const float fy = y - static_cast<float>(iy);
+              const auto wrap = [period](int v) { const int r = v % period; return r < 0 ? r + period : r; };
+              constexpr float invSqrt2 = 0.70710678118f;
+              constexpr float gradients[8][2] = {
+                  {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
+                  {invSqrt2, invSqrt2}, {-invSqrt2, invSqrt2},
+                  {invSqrt2, -invSqrt2}, {-invSqrt2, -invSqrt2}
+              };
+              auto dot = [&](int gx, int gy, float dx, float dy) {
+                  const uint32_t h = noiseHashCell(wrap(gx), wrap(gy));
+                  const float *g = gradients[h & 7u];
+                  return g[0] * dx + g[1] * dy;
+              };
+              const float n00 = dot(ix, iy, fx, fy);
+              const float n10 = dot(ix + 1, iy, fx - 1.0f, fy);
+              const float n01 = dot(ix, iy + 1, fx, fy - 1.0f);
+              const float n11 = dot(ix + 1, iy + 1, fx - 1.0f, fy - 1.0f);
+              const auto fade = [](float t) { return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f); };
+              const float u = fade(fx), v = fade(fy);
+              const float a = n00 + (n10 - n00) * u;
+              const float b = n01 + (n11 - n01) * u;
+              return std::clamp(0.5f + (a + (b - a) * v) * 0.95f, 0.0f, 1.0f);
+          }
+          
+          std::vector<uint8_t> makeWindNoiseImage() {
+              // Two tileable Perlin octaves in one RG8 texture: R is the broad gust
+              // field, G is the smaller terrain-scale ripple. It is uploaded once.
+              constexpr int size = 128;
+              std::vector<uint8_t> pixels(static_cast<size_t>(size * size * 2));
+              for (int y = 0; y < size; ++y) {
+                  for (int x = 0; x < size; ++x) {
+                      const float u = static_cast<float>(x) / static_cast<float>(size);
+                      const float v = static_cast<float>(y) / static_cast<float>(size);
+                      const float broad = gradientNoise2D(u * 4.0f, v * 4.0f, 4);
+                      const float detail = gradientNoise2D(u * 12.0f, v * 12.0f, 12);
+                      const size_t at = static_cast<size_t>((y * size + x) * 2);
+                      pixels[at] = static_cast<uint8_t>(std::lround(broad * 255.0f));
+                      pixels[at + 1] = static_cast<uint8_t>(std::lround(detail * 255.0f));
+                  }
+              }
+              return pixels;
+          }
+          
+          void makeFrustumPlanes(const float view[16], const float proj[16], float outPlanes[24]) noexcept {
+              float vp[16]{};
+              for (int c = 0; c < 4; ++c) {
+                  for (int r = 0; r < 4; ++r) {
+                      vp[c * 4 + r] = proj[0 * 4 + r] * view[c * 4 + 0] +
+                                      proj[1 * 4 + r] * view[c * 4 + 1] +
+                                      proj[2 * 4 + r] * view[c * 4 + 2] +
+                                      proj[3 * 4 + r] * view[c * 4 + 3];
+                  }
+              }
+              float rows[4][4] = {
+                  {vp[0], vp[4], vp[8], vp[12]},
+                  {vp[1], vp[5], vp[9], vp[13]},
+                  {vp[2], vp[6], vp[10], vp[14]},
+                  {vp[3], vp[7], vp[11], vp[15]}
+              };
+              for (int p = 0; p < 6; ++p) {
+                  for (int k = 0; k < 4; ++k) {
+                      const int axis = p / 2;
+                      const float sign = (p % 2 == 0) ? 1.0f : -1.0f;
+                      outPlanes[p * 4 + k] = rows[3][k] + sign * rows[axis][k];
+                  }
+                  const float len = std::sqrt(outPlanes[p * 4] * outPlanes[p * 4] +
+                                              outPlanes[p * 4 + 1] * outPlanes[p * 4 + 1] +
+                                              outPlanes[p * 4 + 2] * outPlanes[p * 4 + 2]);
+                  if (len > 1.0e-8f && std::isfinite(len))
+                      for (int k = 0; k < 4; ++k) outPlanes[p * 4 + k] /= len;
+              }
+          }
           
           enum Uniform { uModel, uView, uProj, uSubPixel, uFogCtl, uMeshCtx, uViewPosTime, uFogAlpha, uFogColor, uBlade, uLightmap, uCount };
           const char *const kUniformNames[uCount] = {
@@ -3439,18 +3834,12 @@ jobs:
           const char *const kVsSrc = R"GLSL(#version 300 es
           precision highp float;
           precision highp int;
-          
-          // One source grass-top quad is one instance. Each leaf uses nine unique
-          // vertices and a static index buffer: four curved width sections plus a tip.
-          // The indexed topology keeps the leaf silhouette smooth without duplicating
-          // vertices in a triangle-list draw.
           layout(location = 0) in vec3 a_p0;
           layout(location = 1) in vec3 a_p1;
           layout(location = 2) in vec3 a_p2;
           layout(location = 3) in vec3 a_p3;
           layout(location = 4) in vec4 a_col;
           layout(location = 5) in vec2 a_light;
-          
           uniform mat4 u_model;
           uniform mat4 u_view;
           uniform mat4 u_proj;
@@ -3460,149 +3849,134 @@ jobs:
           uniform vec4 u_viewPosTime;
           uniform vec4 u_fogAlpha;
           uniform vec4 u_fogColor;
-          uniform vec4 u_blade; // x=time, y=fixed 48 leaves, z=height scale, w=9 unique vertices
+          uniform vec4 u_blade; // time, blades/block, height scale, vertices/blade
           uniform sampler2D s_LightMapTexture;
-          
           out vec3 v_color;
           out float v_t;
           out float v_lit;
           out vec3 v_light;
           out vec4 v_fog;
-          
           uint pcg(uint v) {
               uint s = v * 747796405u + 2891336453u;
               uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
               return (w >> 22u) ^ w;
           }
           float rnd(uint h) { return float(h >> 8u) * (1.0 / 16777216.0); }
+          vec3 bezier(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float t) {
+              float s = 1.0 - t;
+              return s*s*s*p0 + 3.0*s*s*t*p1 + 3.0*s*t*t*p2 + t*t*t*p3;
+          }
+          vec3 bezierDerivative(vec3 p0, vec3 p1, vec3 p2, vec3 p3, float t) {
+              float s = 1.0 - t;
+              return 3.0*s*s*(p1-p0) + 6.0*s*t*(p2-p1) + 3.0*t*t*(p3-p2);
+          }
+          float rowT(int row, bool highLod) {
+              if (highLod) {
+                  if (row == 0) return 0.0;
+                  if (row == 1) return 0.14;
+                  if (row == 2) return 0.28;
+                  if (row == 3) return 0.44;
+                  if (row == 4) return 0.60;
+                  if (row == 5) return 0.78;
+                  if (row == 6) return 0.92;
+                  return 1.0;
+              }
+              if (row == 0) return 0.0;
+              if (row == 1) return 0.50;
+              if (row == 2) return 0.86;
+              return 1.0;
+          }
+          float rowWidth(int row, bool highLod) {
+              if (highLod) {
+                  if (row == 0) return 0.48;
+                  if (row == 1) return 0.70;
+                  if (row == 2) return 0.86;
+                  if (row == 3) return 0.96;
+                  if (row == 4) return 1.00;
+                  if (row == 5) return 0.78;
+                  if (row == 6) return 0.42;
+                  return 0.0;
+              }
+              if (row == 0) return 0.50;
+              if (row == 1) return 0.98;
+              if (row == 2) return 0.46;
+              return 0.0;
+          }
           void killVertex() {
               gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-              v_color = vec3(0.0);
-              v_t = 0.0;
-              v_lit = 1.0;
-              v_light = vec3(1.0);
-              v_fog = vec4(0.0);
+              v_color = vec3(0.0); v_t = 0.0; v_lit = 1.0; v_light = vec3(1.0); v_fog = vec4(0.0);
           }
-          
           void main() {
-              const int kBladeCount = 48;
               int verticesPerBlade = int(u_blade.w + 0.5);
-              if (verticesPerBlade != 7 && verticesPerBlade != 9) { killVertex(); return; }
+              bool highLod = verticesPerBlade == 15;
+              if (!highLod && verticesPerBlade != 7) { killVertex(); return; }
               int bladeId = gl_VertexID / verticesPerBlade;
               int vertexInLeaf = gl_VertexID - bladeId * verticesPerBlade;
-              if (bladeId >= kBladeCount || float(bladeId) >= u_blade.y) { killVertex(); return; }
-          
+              if (bladeId >= 48 || float(bladeId) >= u_blade.y) { killVertex(); return; }
               vec3 mn = min(min(a_p0, a_p1), min(a_p2, a_p3));
               vec3 mx = max(max(a_p0, a_p1), max(a_p2, a_p3));
-              float blockSize = max(mx.x - mn.x, 0.02);
+              float blockSize = max(max(mx.x-mn.x, mx.z-mn.z), 0.02);
               float groundY = a_p0.y;
-          
-              // Seed from the transformed world-space lower corner of this block.
-              // This uses the same model transform as the game's terrain vertex shader,
-              // rather than separately rounding local coordinates and a possibly
-              // camera-relative chunk translation. View, camera, frame and time are
-              // deliberately excluded so walking cannot reshuffle a block's blades.
-              vec3 worldCellOrigin = (u_model * vec4(mn.x, groundY, mn.z, 1.0)).xyz;
-              ivec3 cell = ivec3(floor(worldCellOrigin + vec3(0.5)));
-              uint cellHash = uint(cell.x) * 0x8DA6B343u ^ uint(cell.y) * 0xD8163841u ^ uint(cell.z) * 0xCB1AB31Fu;
-              uint blockSeed = pcg(cellHash ^ 0x9E3779B9u);
+              vec3 worldCell = (u_model * vec4(mn.x, groundY, mn.z, 1.0)).xyz;
+              ivec3 cell = ivec3(floor(worldCell + vec3(0.5)));
+              uint blockSeed = pcg(uint(cell.x)*0x8DA6B343u ^ uint(cell.y)*0xD8163841u ^ uint(cell.z)*0xCB1AB31Fu);
+              uint seed = pcg(blockSeed ^ uint(bladeId)*0x9E3779B9u);
+              float r0=rnd(seed), r1=rnd(pcg(seed^0x68BC21EBu)), r2=rnd(pcg(seed^0x02E5BE93u));
+              float r3=rnd(pcg(seed^0x967A889Bu)), r4=rnd(pcg(seed^0xB5297A4Du)), r5=rnd(pcg(seed^0x1B56C4E9u));
+              // Fallback uses stable clustered placement. The preferred GLES 3.1 path
+              // computes a true world-space Voronoi assignment once per blade.
               int cluster = bladeId >> 2;
-              int member = bladeId & 3;
-              uint clusterSeed = pcg(blockSeed ^ (uint(cluster) * 0x9E3779B9u + 0x68BC21EBu));
-              uint bladeSeed = pcg(clusterSeed ^ (uint(member) * 2654435761u + uint(bladeId) * 2246822519u));
-              float r0 = rnd(bladeSeed);
-              // Cheap decorrelated values from one per-blade hash. This replaces several
-              // repeated integer hashes and trigonometric direction calculations.
-              float r1 = fract(r0 * 1.6180339 + 0.173);
-              float r2 = fract(r0 * 2.4142136 + 0.317);
-              float r3 = fract(r0 * 3.7320508 + 0.419);
-              float r4 = fract(r0 * 5.2360680 + 0.071);
-              float r5 = fract(r0 * 7.1231056 + 0.293);
-          
-              // Twelve stable cluster centres, four nearby roots per cluster. The field
-              // shares a gentle prevailing direction, while each cluster and leaf fans
-              // slightly. This avoids the crosshatch/spike look of fully independent yaw.
-              float c0 = rnd(clusterSeed);
-              float c1 = fract(c0 * 3.731 + 0.219);
-              float clusterSpread = 0.035 + 0.045 * r5;
-              vec2 memberOffset = member == 0 ? vec2(-0.34, -0.26) :
-                                  member == 1 ? vec2( 0.31, -0.30) :
-                                  member == 2 ? vec2(-0.28,  0.34) : vec2(0.33, 0.28);
-              vec2 inBlock = clamp(vec2(0.06 + 0.88 * c0, 0.06 + 0.88 * c1) +
-                                   memberOffset * clusterSpread + (vec2(r0, r1) - 0.5) * 0.035,
-                                   vec2(0.025), vec2(0.975));
-              vec2 fieldAxis = normalize(vec2(0.86, 0.51));
-              vec2 fieldSide = vec2(-fieldAxis.y, fieldAxis.x);
-              vec2 clusterAxis = normalize(fieldAxis + fieldSide * ((rnd(pcg(clusterSeed ^ 0xB5297A4Du)) - 0.5) * 0.58));
-              vec2 clusterSide = vec2(-clusterAxis.y, clusterAxis.x);
-              vec2 growth = normalize(clusterAxis + clusterSide * ((float(member) - 1.5) * 0.10 + (r2 - 0.5) * 0.18));
-              vec2 side = vec2(-growth.y, growth.x);
-          
-              vec2 rootLocal = mn.xz + inBlock * blockSize;
-              vec3 rootWorld = (u_model * vec4(rootLocal.x, groundY, rootLocal.y, 1.0)).xyz;
-              vec2 worldXZ = rootWorld.xz;
-          
-              // Height and width vary per leaf, not by camera distance. Wider leaves and
-              // a broad middle profile restore the fuller curved Grassier Grass look.
-              float height = (0.76 + 0.42 * r2) * (0.96 + 0.08 * r3) * u_blade.z;
-              float width = 0.092 + 0.042 * r4;
-              float forwardLean = (0.16 + 0.23 * r1) * height;
-              float sideLean = (r3 - 0.5) * 0.24 * height;
-              vec2 lean = growth * forwardLean + side * sideLean;
-          
-              // Very subtle world-anchored wind. It never changes the seed, base point,
-              // leaf dimensions, or indexed topology; it only moves the upper blade.
-              float phase = u_blade.x * 0.34 + r5 * 6.2831853 + dot(worldXZ, vec2(0.13, 0.17));
-              vec2 tipOffset = lean + growth * (sin(phase) * 0.008 * height);
-          
-              // Near LOD keeps the full five-row curved leaf. Far LOD uses a seven-
-              // vertex / five-triangle leaf (root, middle, upper pair, pointed tip),
-              // following Ghost of Tsushima's high/low vertex-count strategy.
-              float t;
-              float sideSign;
-              float widthAt;
-              if (verticesPerBlade == 9) {
-                  t = vertexInLeaf < 2 ? 0.0 :
-                      (vertexInLeaf < 4 ? 0.24 :
-                      (vertexInLeaf < 6 ? 0.50 : (vertexInLeaf < 8 ? 0.78 : 1.0)));
-                  sideSign = (vertexInLeaf == 0 || vertexInLeaf == 2 || vertexInLeaf == 4 || vertexInLeaf == 6) ? -1.0 :
-                             ((vertexInLeaf == 1 || vertexInLeaf == 3 || vertexInLeaf == 5 || vertexInLeaf == 7) ? 1.0 : 0.0);
-                  widthAt = t < 0.01 ? 0.50 : (t < 0.30 ? 0.84 : (t < 0.64 ? 1.00 : (t < 0.90 ? 0.56 : 0.0)));
-              } else {
-                  t = vertexInLeaf < 2 ? 0.0 : (vertexInLeaf < 4 ? 0.46 : (vertexInLeaf < 6 ? 0.82 : 1.0));
-                  sideSign = (vertexInLeaf == 0 || vertexInLeaf == 2 || vertexInLeaf == 4) ? -1.0 :
-                             ((vertexInLeaf == 1 || vertexInLeaf == 3 || vertexInLeaf == 5) ? 1.0 : 0.0);
-                  widthAt = t < 0.01 ? 0.50 : (t < 0.65 ? 0.96 : (t < 0.90 ? 0.54 : 0.0));
-              }
-              float smoothBend = t * t * (3.0 - 2.0 * t);
-              float lateralCurve = (r3 - 0.5) * 0.72 * height * (4.0 * t * (1.0 - t));
-              float twist = (r5 - 0.5) * 0.22 * t;
-              vec2 sideAt = normalize(side + growth * twist);
-              vec2 centerOffset = tipOffset * smoothBend + side * lateralCurve;
-              vec2 sideOffset = sideAt * (sideSign * widthAt * width * 0.5);
-              float bladeY = height * (t - 0.055 * t * t);
-              vec3 localPosition = vec3(rootLocal.x + centerOffset.x + sideOffset.x,
-                                        groundY - 0.03 * blockSize + bladeY,
-                                        rootLocal.y + centerOffset.y + sideOffset.y);
-              vec4 worldPosition = u_model * vec4(localPosition, 1.0);
-          
-              mat4 projection = u_proj;
-              projection[2].x += u_subPixel.x;
-              projection[2].y -= u_subPixel.y;
-              gl_Position = projection * (u_view * worldPosition);
-          
-              vec4 fogControl = mix(u_fogCtl, vec4(0.9900000095367431640625, 1.0, 100000.0, 100000.0), bvec4(u_meshCtx.x > 0.5));
-              float cameraDistance = length(u_viewPosTime.xyz - worldPosition.xyz);
-              v_fog = vec4(u_fogColor.xyz, clamp((((cameraDistance / fogControl.z) + u_fogAlpha.x) - fogControl.x) / (fogControl.y - fogControl.x), 0.0, 1.0));
-          
-              uvec2 packedLight = uvec2(round(a_light * 65535.0));
-              vec2 lightUV = vec2(uvec2(packedLight.y >> 4u, packedLight.y) & uvec2(15u)) * 0.066666670143604278564453125;
-              v_light = texture(s_LightMapTexture, lightUV).rgb;
-              float directional = 0.90 + 0.10 * abs(dot(side, vec2(0.35, 0.93675)));
-              float variation = 0.94 + 0.10 * r1;
-              v_color = mix(a_col.rgb, vec3(0.48, 0.69, 0.53), 0.20) * variation;
-              v_lit = directional;
-              v_t = t;
+              uint cseed = pcg(blockSeed ^ uint(cluster)*0x9E3779B9u);
+              vec2 cpos = vec2(rnd(cseed), rnd(pcg(cseed^0xA511E9B3u)));
+              vec2 offsets[4] = vec2[4](vec2(-.34,-.26),vec2(.31,-.30),vec2(-.28,.34),vec2(.33,.28));
+              int member=bladeId&3;
+              vec2 rootXZ = mn.xz + clamp(vec2(.06+.88*cpos.x,.06+.88*cpos.y) + offsets[member]*.045 + (vec2(r0,r1)-.5)*.035, vec2(.025),vec2(.975))*blockSize;
+              vec2 prevailing=normalize(vec2(.82,.57));
+              float ca=(rnd(pcg(cseed^0xB5297A4Du))-.5)*2.10;
+              vec2 clumpDir=normalize(vec2(cos(ca)*prevailing.x-sin(ca)*prevailing.y, sin(ca)*prevailing.x+cos(ca)*prevailing.y));
+              vec2 side=vec2(-clumpDir.y,clumpDir.x);
+              vec2 growth=normalize(clumpDir+side*((float(member)-1.5)*.14+(r2-.5)*.28));
+              side=vec2(-growth.y,growth.x);
+              float height=(.76+.42*r2)*(.92+.16*r3)*u_blade.z;
+              float width=(.115+.050*r4);
+              float lean=(.17+.25*r1);
+              float curve=(r3-.5)*.60;
+              float phase=6.2831853*r5;
+              vec2 windDir=normalize(vec2(.82,.57));
+              float broad=sin(u_blade.x*.72+dot(rootXZ,vec2(.047,.031))+phase*.12);
+              float detail=sin(u_blade.x*1.7+dot(rootXZ,vec2(-.091,.073))+phase*1.7);
+              float gust=.55+.45*(.5+.5*sin(u_blade.x*.18+dot(rootXZ,windDir)*.015));
+              vec2 windOffset=(windDir*(broad*.145+detail*.038)+side*detail*.026)*gust;
+              vec2 baseLean=growth*(lean*height)+side*(curve*height);
+              vec2 tipLean=baseLean+windOffset*height;
+              vec3 p0=vec3(rootXZ.x,groundY-.025*blockSize,rootXZ.y);
+              vec3 p1=p0+vec3(tipLean.x*.12, height*.32, tipLean.y*.12);
+              vec3 p2=p0+vec3(tipLean.x*.64+side.x*curve*height*.30,height*.76,tipLean.y*.64+side.y*curve*height*.30);
+              vec3 p3=p0+vec3(tipLean.x+side.x*curve*height*.55,height,tipLean.y+side.y*curve*height*.55);
+              int rows = highLod ? 7 : 3;
+              int row = vertexInLeaf == verticesPerBlade-1 ? rows : vertexInLeaf/2;
+              float t=rowT(row,highLod);
+              float sideSign=(vertexInLeaf==verticesPerBlade-1)?0.0:((vertexInLeaf&1)==0?-1.0:1.0);
+              float widthAt=rowWidth(row,highLod);
+              vec3 center=bezier(p0,p1,p2,p3,t);
+              vec3 tangent=normalize(bezierDerivative(p0,p1,p2,p3,t));
+              vec3 bladeSide=normalize(vec3(-growth.y,0.0,growth.x));
+              vec3 normal=normalize(cross(bladeSide,tangent)+bladeSide*(sideSign*0.42));
+              vec3 toCamera=normalize(u_viewPosTime.xyz-center);
+              float edgeOn=1.0-abs(dot(bladeSide,toCamera));
+              float apparentWidth=1.0+0.22*smoothstep(0.40,0.95,edgeOn);
+              vec3 worldPosition=center + bladeSide*(sideSign*widthAt*width*0.5*apparentWidth);
+              mat4 projection=u_proj; projection[2].x+=u_subPixel.x; projection[2].y-=u_subPixel.y;
+              gl_Position=projection*(u_view*vec4(worldPosition,1.0));
+              vec4 fogControl=mix(u_fogCtl,vec4(.99,1.0,100000.0,100000.0),bvec4(u_meshCtx.x>.5));
+              float cameraDistance=length(u_viewPosTime.xyz-worldPosition);
+              v_fog=vec4(u_fogColor.xyz,clamp((((cameraDistance/fogControl.z)+u_fogAlpha.x)-fogControl.x)/(fogControl.y-fogControl.x),0.0,1.0));
+              uvec2 packedLight=uvec2(round(a_light*65535.0));
+              vec2 lightUV=vec2(uvec2(packedLight.y>>4u,packedLight.y)&uvec2(15u))*0.06666667;
+              v_light=texture(s_LightMapTexture,lightUV).rgb;
+              v_color=mix(a_col.rgb,vec3(.96,1.00,.92),.18)*(0.97+0.06*r3);
+              v_lit=.88+.12*abs(dot(normal,normalize(vec3(.35,.62,.70))));
+              v_t=t;
           }
           )GLSL";
           
@@ -3617,66 +3991,471 @@ jobs:
           out vec4 o_color;
           void main() {
               float t = clamp(v_t, 0.0, 1.0);
-              vec3 rootGreen = vec3(0.22, 0.43, 0.34);
-              vec3 middleGreen = vec3(0.39, 0.67, 0.53);
-              vec3 tipGreen = vec3(0.61, 0.78, 0.64);
+              vec3 rootGreen = vec3(0.155, 0.285, 0.065);
+              vec3 middleGreen = vec3(0.285, 0.475, 0.115);
+              vec3 tipGreen = vec3(0.525, 0.675, 0.215);
               vec3 gradient = mix(rootGreen, middleGreen, smoothstep(0.0, 0.68, t));
               gradient = mix(gradient, tipGreen, smoothstep(0.66, 1.0, t));
-              vec3 color = gradient * v_color * v_light * v_lit;
+              float rootOcclusion = mix(0.76, 1.0, smoothstep(0.0, 0.52, t));
+              vec3 color = gradient * v_color * v_light * v_lit * rootOcclusion;
               o_color = vec4(mix(color, v_fog.rgb, v_fog.a), 1.0);
           }
           )GLSL";
           
+          // Ghost-inspired GPU blade generation. Each invocation creates one compact
+          // per-blade record; the render vertex shader no longer repeats the hash,
+          // clump search and wind-field sampling for every vertex of the same blade.
+          const char *const kComputeFsSrc = R"GLSL(#version 310 es
+          precision highp float;
+          precision highp int;
+          in vec3 v_color;
+          in float v_t;
+          in float v_lit;
+          in vec3 v_light;
+          in vec4 v_fog;
+          out vec4 o_color;
+          void main() {
+              float t = clamp(v_t, 0.0, 1.0);
+              vec3 rootGreen = vec3(0.155, 0.285, 0.065);
+              vec3 middleGreen = vec3(0.285, 0.475, 0.115);
+              vec3 tipGreen = vec3(0.525, 0.675, 0.215);
+              vec3 gradient = mix(rootGreen, middleGreen, smoothstep(0.0, 0.68, t));
+              gradient = mix(gradient, tipGreen, smoothstep(0.66, 1.0, t));
+              float rootOcclusion = mix(0.76, 1.0, smoothstep(0.0, 0.52, t));
+              vec3 color = gradient * v_color * v_light * v_lit * rootOcclusion;
+              o_color = vec4(mix(color, v_fog.rgb, v_fog.a), 1.0);
+          }
+          )GLSL";
+          
+          const char *const kComputeSrc = R"GLSL(#version 310 es
+          precision highp float;
+          precision highp int;
+          layout(local_size_x=64) in;
+          layout(std430, binding=0) readonly buffer PackedSource { float q[]; };
+          struct BladeData { vec4 rootHeight; vec4 directionWidthPhase; vec4 shape; vec2 lightUv; float colorVariation; uint packedHue; };
+          layout(std430, binding=1) writeonly buffer BladeOutput { BladeData blades[]; };
+          uniform vec4 uParams; // quad count, blades per quad, height multiplier, candidate capacity
+          uniform vec4 uWind;   // prevailing XZ direction, reserved time offset, wind strength
+          uint pcg(uint v) { uint s=v*747796405u+2891336453u; uint w=((s>>((s>>28u)+4u))^s)*277803737u; return (w>>22u)^w; }
+          float rnd(uint h) { return float(h>>8u)*(1.0/16777216.0); }
+          uint hashCell(ivec2 c) { return pcg(uint(c.x)*0x8DA6B343u ^ uint(c.y)*0xD8163841u ^ 0xCB1AB31Fu); }
+          float valueNoise(vec2 p) {
+              ivec2 i=ivec2(floor(p)); vec2 f=fract(p); f=f*f*(3.0-2.0*f);
+              float a=rnd(hashCell(i)); float b=rnd(hashCell(i+ivec2(1,0)));
+              float c=rnd(hashCell(i+ivec2(0,1))); float d=rnd(hashCell(i+ivec2(1,1)));
+              return mix(mix(a,b,f.x),mix(c,d,f.x),f.y);
+          }
+          void main() {
+              uint gid=gl_GlobalInvocationID.x;
+              uint quadCount=uint(uParams.x+0.5);
+              uint bladeCount=uint(uParams.y+0.5);
+              uint capacity=uint(uParams.w+0.5);
+              if (bladeCount==0u || gid>=quadCount*bladeCount || gid>=capacity) return;
+              uint quadId=gid/bladeCount;
+              uint bladeId=gid-quadId*bladeCount;
+              uint base=quadId*18u;
+              vec3 p0=vec3(q[base],q[base+1u],q[base+2u]);
+              vec3 p1=vec3(q[base+3u],q[base+4u],q[base+5u]);
+              vec3 p2=vec3(q[base+6u],q[base+7u],q[base+8u]);
+              vec3 p3=vec3(q[base+9u],q[base+10u],q[base+11u]);
+              vec3 mn=min(min(p0,p1),min(p2,p3));
+              vec3 mx=max(max(p0,p1),max(p2,p3));
+              float blockSize=max(max(mx.x-mn.x,mx.z-mn.z),0.02);
+              float groundY=(p0.y+p1.y+p2.y+p3.y)*0.25;
+              // The seed is derived only from the absolute world-space cell, never camera, frame or view matrix.
+              ivec2 worldCell=ivec2(floor(mn.xz+vec2(0.5)));
+              uint blockSeed=hashCell(worldCell);
+              uint seed=pcg(blockSeed ^ (bladeId*0x9E3779B9u + 0x68BC21EBu));
+              float r0=rnd(seed), r1=rnd(pcg(seed^0xA511E9B3u));
+              float r2=rnd(pcg(seed^0x63D83595u)), r3=rnd(pcg(seed^0xB5297A4Du));
+              float r4=rnd(pcg(seed^0x1B56C4E9u)), r5=rnd(pcg(seed^0x967A889Bu));
+              // Jittered candidate lattice: 48 cells are permuted per world block, so
+              // every LOD prefix remains spatially spread instead of collapsing into a
+              // random corner. Voronoi sites below still create natural local clumps.
+              uint latticeCell=(bladeId*17u+(blockSeed%48u))%48u;
+              vec2 lattice=vec2(float(latticeCell%8u),float(latticeCell/8u));
+              vec2 jitter=(vec2(r0,r1)-0.5)*1.05;
+              vec2 candidate=mn.xz + ((lattice+vec2(0.5)+jitter)/vec2(8.0,6.0))*blockSize;
+              // Jittered world-space Voronoi clumps: one nearby cell search gives related
+              // growth direction, height and tint to blades in the same natural-looking tuft.
+              const float clumpScale=3.00;
+              ivec2 baseCell=ivec2(floor(candidate*clumpScale));
+              float nearestD=1.0e20; vec2 nearestSite=candidate; uint clumpSeed=0u;
+              for (int dz=-1;dz<=1;++dz) for (int dx=-1;dx<=1;++dx) {
+                  ivec2 siteCell=baseCell+ivec2(dx,dz);
+                  uint h=hashCell(siteCell);
+                  vec2 jitter=vec2(rnd(pcg(h^0xA511E9B3u)),rnd(pcg(h^0x63D83595u)));
+                  vec2 site=(vec2(siteCell)+vec2(0.20)+0.60*jitter)/clumpScale;
+                  vec2 delta=site-candidate; float d=dot(delta,delta);
+                  if (d<nearestD) { nearestD=d; nearestSite=site; clumpSeed=h; }
+              }
+              // Pull a little toward the Voronoi centre; avoid all blades landing on one point.
+              vec2 rootXZ=mix(candidate,nearestSite,0.22);
+              float clumpRand=rnd(pcg(clumpSeed^0xB5297A4Du));
+              float clumpAngle=(clumpRand-0.5)*2.10;
+              vec2 prevailing=normalize(uWind.xy);
+              vec2 clumpDir=normalize(vec2(prevailing.x*cos(clumpAngle)-prevailing.y*sin(clumpAngle),
+                                            prevailing.x*sin(clumpAngle)+prevailing.y*cos(clumpAngle)));
+              vec2 clumpSide=vec2(-clumpDir.y,clumpDir.x);
+              // Shared clump alignment plus modest independent blade-to-blade variation.
+              vec2 growth=normalize(clumpDir+clumpSide*((r2-0.5)*0.36));
+              float clumpHeight=0.91+0.18*rnd(pcg(clumpSeed^0xC2B2AE35u));
+              float height=(0.86+0.30*r3)*clumpHeight*uParams.z;
+              float width=(0.115+0.050*r4)*(0.90+0.20*rnd(pcg(clumpSeed^0x27D4EB2Fu)));
+              float lean=0.20+0.30*r1;
+              float sideCurve=(r5-0.5)*0.96;
+              float phase=6.28318530718*r0;
+              // Sample two stationary spatial wind scales once per blade. Time is applied
+              // later in the vertex shader so the generated placement buffer remains cached.
+              float broad=valueNoise(rootXZ*0.040);
+              float fine=valueNoise(rootXZ*0.145+vec2(13.7,29.3));
+              float windStrength=clamp(0.40+0.66*broad+0.20*fine,0.25,1.20)*uWind.w;
+              uvec2 packedLight=uvec2(round(vec2(q[base+16u],q[base+17u])*65535.0));
+              vec2 lightUV=vec2(uvec2(packedLight.y>>4u,packedLight.y)&uvec2(15u))*0.0666666701;
+              vec3 sourceColor=clamp(vec3(q[base+12u],q[base+13u],q[base+14u]),vec3(0.0),vec3(1.0));
+              float baseTint=clamp((sourceColor.r+sourceColor.g+sourceColor.b)*(1.0/3.0),0.72,1.30);
+              float colorVariation=(0.96+0.08*rnd(pcg(clumpSeed^0x165667B1u)))*
+                                   (0.985+0.03*r3)*(0.97+0.06*rnd(pcg(clumpSeed^0xD3A2646Cu)))*baseTint;
+              // Preserve the original Minecraft/biome hue in 30 bits without growing the
+              // 64-byte blade record. Normalize hue around neutral white to avoid double
+              // applying the source brightness already captured by baseTint.
+              float sourceMean=max((sourceColor.r+sourceColor.g+sourceColor.b)*(1.0/3.0),0.001);
+              vec3 hue=clamp(sourceColor/sourceMean,vec3(0.65),vec3(1.45));
+              uvec3 hue10=uvec3(round((hue-vec3(0.65))*(1023.0/0.80)));
+              uint packedHue=(hue10.r&1023u)|((hue10.g&1023u)<<10u)|((hue10.b&1023u)<<20u);
+              vec3 root=vec3(rootXZ.x,groundY,rootXZ.y);
+              blades[gid].rootHeight=vec4(root,height);
+              blades[gid].directionWidthPhase=vec4(growth,width,phase);
+              // shape.w is reserved for a future player-disturbance field; zero for now.
+              blades[gid].shape=vec4(lean,sideCurve,windStrength,0.0);
+              blades[gid].lightUv=lightUV;
+              blades[gid].colorVariation=colorVariation;
+              blades[gid].packedHue=packedHue;
+          }
+          )GLSL";
+          
+          const char *const kComputeCullSrc = R"GLSL(#version 310 es
+          precision highp float;
+          precision highp int;
+          layout(local_size_x=64) in;
+          struct BladeData { vec4 rootHeight; vec4 directionWidthPhase; vec4 shape; vec2 lightUv; float colorVariation; uint packedHue; };
+          layout(std430,binding=0) readonly buffer BladeInput { BladeData blades[]; };
+          layout(std430,binding=1) writeonly buffer VisibleIndices { uint visibleIndices[]; };
+          layout(std430,binding=2) buffer VisibleCounter { uint visibleCount; };
+          layout(std430,binding=3) writeonly buffer VisibleWind { vec4 visibleWind[]; };
+          uniform vec4 uFrustumPlanes[6];
+          uniform vec4 uCameraFar;
+          uniform vec4 uWindTimeDirection; // time, direction X, direction Z, scroll speed
+          uniform vec4 uCullParams;       // candidate count, reserved, reserved, reserved
+          uniform sampler2D s_WindNoise;
+          uniform int uWindNoiseEnabled;
+          bool outsidePlane(vec4 plane, vec3 center, float radius) {
+              return dot(plane.xyz, center) + plane.w < -radius;
+          }
+          void main() {
+              uint id=gl_GlobalInvocationID.x;
+              uint total=uint(uCullParams.x+0.5);
+              if(id>=total) return;
+              BladeData b=blades[id];
+              vec3 root=b.rootHeight.xyz;
+              float h=b.rootHeight.w;
+              vec2 growth=normalize(b.directionWidthPhase.xy);
+              vec2 side=vec2(-growth.y,growth.x);
+              vec2 lean=growth*(b.shape.x*h)+side*(b.shape.y*h*0.42);
+              // A conservative sphere covers the curved blade plus the maximum wind bend.
+              vec3 center=root+vec3(lean.x*0.42,h*0.50,lean.y*0.42);
+              float radius=h*1.08+0.24;
+              if(distance(center,uCameraFar.xyz)>uCameraFar.w+radius) return;
+              for(int p=0;p<6;++p) if(outsidePlane(uFrustumPlanes[p],center,radius)) return;
+          
+              vec2 windDir=normalize(uWindTimeDirection.yz);
+              vec2 uv=root.xz*0.0030-windDir*(uWindTimeDirection.x*uWindTimeDirection.w);
+              vec2 field;
+              if(uWindNoiseEnabled!=0) field=textureLod(s_WindNoise,uv,0.0).rg*2.0-1.0;
+              else field=vec2(sin(dot(root.xz,vec2(.031,.047))+uWindTimeDirection.x*.42),
+                              sin(dot(root.xz,vec2(-.071,.053))+uWindTimeDirection.x*.86));
+              float gust=clamp(0.80+field.x*0.22,0.52,1.05);
+              uint dst=atomicAdd(visibleCount,1u);
+              visibleIndices[dst]=id;
+              visibleWind[dst]=vec4(field,gust,0.0);
+          }
+          )GLSL";
+          
+          const char *const kComputeFinalizeSrc = R"GLSL(#version 310 es
+          precision highp int;
+          layout(local_size_x=1) in;
+          layout(std430,binding=2) readonly buffer VisibleCounter { uint visibleCount; };
+          layout(std430,binding=3) writeonly buffer DrawCommand { uint command[]; };
+          uniform int uIndexCount;
+          void main() {
+              command[0]=uint(uIndexCount);
+              command[1]=visibleCount;
+              command[2]=0u;
+              command[3]=0u;
+              command[4]=0u;
+          }
+          )GLSL";
+          
+          const char *const kComputeVsSrc = R"GLSL(#version 310 es
+          precision highp float;
+          precision highp int;
+          struct BladeData { vec4 rootHeight; vec4 directionWidthPhase; vec4 shape; vec2 lightUv; float colorVariation; uint packedHue; };
+          layout(std430,binding=0) readonly buffer BladeOutput { BladeData blades[]; };
+          layout(std430,binding=1) readonly buffer VisibleIndices { uint visibleIndices[]; };
+          layout(std430,binding=3) readonly buffer VisibleWind { vec4 windEntries[]; };
+          uniform mat4 u_view;
+          uniform mat4 u_proj;
+          uniform vec4 u_subPixel;
+          uniform vec4 u_fogCtl;
+          uniform vec4 u_meshCtx;
+          uniform vec4 u_viewPosTime;
+          uniform vec4 u_fogAlpha;
+          uniform vec4 u_fogColor;
+          uniform vec4 u_blade; // time, vertices per blade, wind direction XZ
+          uniform sampler2D s_LightMapTexture;
+          out vec3 v_color;
+          out float v_t;
+          out float v_lit;
+          out vec3 v_light;
+          out vec4 v_fog;
+          vec3 cubicBezier(vec3 p0,vec3 p1,vec3 p2,vec3 p3,float t) {
+              float s=1.0-t; return s*s*s*p0+3.0*s*s*t*p1+3.0*s*t*t*p2+t*t*t*p3;
+          }
+          vec3 cubicDerivative(vec3 p0,vec3 p1,vec3 p2,vec3 p3,float t) {
+              float s=1.0-t; return 3.0*s*s*(p1-p0)+6.0*s*t*(p2-p1)+3.0*t*t*(p3-p2);
+          }
+          float rowT(int row,bool highLod) {
+              if(highLod) { if(row==0)return 0.0; if(row==1)return .14; if(row==2)return .28; if(row==3)return .44; if(row==4)return .60; if(row==5)return .78; if(row==6)return .92; return 1.0; }
+              if(row==0)return 0.0; if(row==1)return .50; if(row==2)return .86; return 1.0;
+          }
+          float rowWidth(int row,bool highLod) {
+              if(highLod) { if(row==0)return .48; if(row==1)return .70; if(row==2)return .86; if(row==3)return .96; if(row==4)return 1.0; if(row==5)return .78; if(row==6)return .42; return 0.0; }
+              if(row==0)return .50; if(row==1)return .98; if(row==2)return .46; return 0.0;
+          }
+          void main() {
+              BladeData b=blades[visibleIndices[gl_InstanceID]];
+              vec4 windData=windEntries[gl_InstanceID];
+              bool highLod=int(u_blade.y+.5)==15;
+              int row=gl_VertexID==int(u_blade.y+.5)-1 ? (highLod?7:3) : gl_VertexID/2;
+              float t=rowT(row,highLod);
+              float sideSign=(gl_VertexID==int(u_blade.y+.5)-1)?0.0:((gl_VertexID&1)==0?-1.0:1.0);
+              float widthProfile=rowWidth(row,highLod);
+              vec3 root=b.rootHeight.xyz; float h=b.rootHeight.w;
+              vec2 growth=normalize(b.directionWidthPhase.xy); vec2 side=vec2(-growth.y,growth.x);
+              float width=b.directionWidthPhase.z; float phase=b.directionWidthPhase.w;
+              float time=u_blade.x;
+              vec2 windDir=normalize(u_blade.zw); vec2 windSide=vec2(-windDir.y,windDir.x);
+              // The compute cull pass samples the two-channel scrolling Perlin field once
+              // per visible blade. Each vertex reuses that cached result; only a tiny
+              // phase-offset sine adds the characteristic tip flutter.
+              // One coherent gust defines the blade's Bezier control points. A smaller
+              // phase-offset flutter is applied after curve evaluation, increasing toward
+              // the tip; this avoids changing the control curve independently per vertex.
+              vec2 windOffset=(windDir*(windData.x*.285+windData.y*.080)+
+                               windSide*(windData.y*.045))*b.shape.z*windData.z*h;
+              vec2 baseLean=growth*(b.shape.x*h)+side*(b.shape.y*h*.42);
+              vec2 bend=baseLean+windOffset;
+              vec2 curveOffset=side*(b.shape.y*h);
+              vec3 p0=root;
+              vec3 p1=root+vec3(bend.x*.14+curveOffset.x*.16,h*.31,bend.y*.14+curveOffset.y*.16);
+              vec3 p2=root+vec3(bend.x*.66+curveOffset.x*.72,h*.76,bend.y*.66+curveOffset.y*.72);
+              vec3 p3=root+vec3(bend.x+curveOffset.x,h,bend.y+curveOffset.y);
+              vec3 center=cubicBezier(p0,p1,p2,p3,t);
+              float flutter=sin(time*1.22+phase+t*1.85);
+              center.xz+=windSide*(flutter*.035*b.shape.z*windData.z*h*smoothstep(.04,1.0,t));
+              vec3 tangent=normalize(cubicDerivative(p0,p1,p2,p3,t));
+              vec3 bladeSide=normalize(vec3(side.x,0.0,side.y));
+              vec3 curvedNormal=normalize(cross(bladeSide,tangent)+bladeSide*(sideSign*0.42));
+              vec3 toCamera=normalize(u_viewPosTime.xyz-center);
+              float edgeOn=1.0-abs(dot(bladeSide,toCamera));
+              float glancingWidth=1.0+.22*smoothstep(.40,.95,edgeOn);
+              float taper=widthProfile*width*glancingWidth*.5;
+              vec3 worldPosition=center+bladeSide*(sideSign*taper);
+              mat4 projection=u_proj; projection[2].x+=u_subPixel.x; projection[2].y-=u_subPixel.y;
+              gl_Position=projection*(u_view*vec4(worldPosition,1.0));
+              vec4 fogControl=mix(u_fogCtl,vec4(.99,1.0,100000.0,100000.0),bvec4(u_meshCtx.x>.5));
+              float cameraDistance=length(u_viewPosTime.xyz-worldPosition);
+              v_fog=vec4(u_fogColor.xyz,clamp((((cameraDistance/fogControl.z)+u_fogAlpha.x)-fogControl.x)/(fogControl.y-fogControl.x),0.0,1.0));
+              v_light=texture(s_LightMapTexture,b.lightUv).rgb;
+              uvec3 hue10=uvec3(b.packedHue&1023u,(b.packedHue>>10u)&1023u,(b.packedHue>>20u)&1023u);
+              vec3 sourceHue=vec3(hue10)*(0.80/1023.0)+vec3(0.65);
+              v_color=vec3(.96,1.00,.92)*b.colorVariation*mix(vec3(1.0),sourceHue,0.30);
+              float normalFade=smoothstep(24.0,64.0,cameraDistance);
+              vec3 stableNormal=normalize(mix(curvedNormal,vec3(0.0,1.0,0.0),normalFade*0.58));
+              v_lit=.88+.12*abs(dot(stableNormal,normalize(vec3(.35,.62,.70))));
+              v_t=t;
+          }
+          )GLSL";
+          
+          
+          
+          std::atomic<uint32_t> gComputeCacheHits{0};
+          std::atomic<uint32_t> gComputeCacheMisses{0};
+          std::atomic<uint32_t> gComputeDispatches{0};
+          std::atomic<uint32_t> gComputeIndirectDraws{0};
+          std::atomic<uint32_t> gComputeCullDispatches{0};
+          std::atomic<uint32_t> gComputeCandidatesTested{0};
+          
+          uint64_t hashComputeTile(const PackedGrassQuad *quads, uint32_t count, int bladeCount, float heightScale) noexcept {
+              // Order-independent 64-bit fingerprint: engine terrain draw ordering may
+              // change with the camera, while the same world-space block set should reuse
+              // its generated blade SSBO. Duplicate quads still affect the sum/count.
+              uint64_t sum = 0x9E3779B97F4A7C15ull;
+              uint64_t folded = 0xD6E8FEB86659FD93ull;
+              for (uint32_t i = 0; i < count; ++i) {
+                  const auto *bytes = reinterpret_cast<const uint8_t *>(&quads[i]);
+                  uint64_t h = 1469598103934665603ull;
+                  for (size_t j = 0; j < sizeof(PackedGrassQuad); ++j) {
+                      h ^= bytes[j];
+                      h *= 1099511628211ull;
+                  }
+                  h ^= h >> 30; h *= 0xBF58476D1CE4E5B9ull;
+                  h ^= h >> 27; h *= 0x94D049BB133111EBull;
+                  h ^= h >> 31;
+                  sum += h * 0x9E3779B97F4A7C15ull;
+                  folded ^= (h << (h & 31u)) | (h >> ((64u - (h & 31u)) & 63u));
+              }
+              uint32_t heightBits = 0;
+              std::memcpy(&heightBits, &heightScale, sizeof(heightBits));
+              uint64_t final = sum ^ folded ^ (static_cast<uint64_t>(count) << 32) ^
+                               (static_cast<uint64_t>(static_cast<uint32_t>(bladeCount)) << 16) ^ heightBits;
+              final ^= final >> 30; final *= 0xBF58476D1CE4E5B9ull;
+              final ^= final >> 27; final *= 0x94D049BB133111EBull;
+              return final ^ (final >> 31);
+          }
+          
+          size_t computeLodIndex(int bladeCount) noexcept {
+              switch (bladeCount) {
+                  case 46: return 0;
+                  case 30: return 1;
+                  case 16: return 2;
+                  case 8: return 3;
+                  default: return 0;
+              }
+          }
+          
           } // namespace
+          
+          ComputeCacheStats takeComputeCacheStats() noexcept {
+              return ComputeCacheStats{
+                  gComputeCacheHits.exchange(0, std::memory_order_relaxed),
+                  gComputeCacheMisses.exchange(0, std::memory_order_relaxed),
+                  gComputeDispatches.exchange(0, std::memory_order_relaxed),
+                  gComputeIndirectDraws.exchange(0, std::memory_order_relaxed),
+                  gComputeCullDispatches.exchange(0, std::memory_order_relaxed),
+                  gComputeCandidatesTested.exchange(0, std::memory_order_relaxed),
+              };
+          }
           
           int bladeCountForDistanceSquared(float distanceSquared) noexcept {
               // Chunk-level policy requested for the POCO C3: keep the close field rich,
               // then spend progressively less vertex work on distant chunks. Every tier
               // uses a stable prefix of the same block-local blade IDs; it never rerolls.
-              if (!std::isfinite(distanceSquared) || distanceSquared <= 16.0f * 16.0f) return kBladeCount;
-              if (distanceSquared <= 32.0f * 32.0f) return 40;
-              if (distanceSquared <= 48.0f * 48.0f) return 28;
-              if (distanceSquared <= 72.0f * 72.0f) return 16;
-              return 8;
+              if (!std::isfinite(distanceSquared) || distanceSquared <= 16.0f * 16.0f) return 46;
+              if (distanceSquared <= 32.0f * 32.0f) return 30;
+              if (distanceSquared <= 48.0f * 48.0f) return 16;
+              if (distanceSquared <= 72.0f * 72.0f) return 8;
+              return 0;
           }
           
           LodStats takeLodStats() noexcept {
               return LodStats{
-                  gLod48Chunks.exchange(0, std::memory_order_relaxed),
-                  gLod40Chunks.exchange(0, std::memory_order_relaxed),
-                  gLod28Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod46Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod30Chunks.exchange(0, std::memory_order_relaxed),
                   gLod16Chunks.exchange(0, std::memory_order_relaxed),
                   gLod8Chunks.exchange(0, std::memory_order_relaxed),
+                  gLod0Chunks.exchange(0, std::memory_order_relaxed),
               };
           }
           
-          namespace {
-          int bladeCountForChunk(const DrawInput &in) noexcept {
-              if (!in.model || !in.viewPosTime) return kBladeCount;
+          int bladeCountForChunkBounds(const float model[16], const float camera[4]) noexcept {
+              if (!model || !camera) return kBladeCount;
           
-              // RenderChunk's model matrix translation is the chunk origin. Transform the
-              // local 16x16 XZ center and half-extents so scaled/rotated model matrices are
-              // handled without reading or remapping the game's terrain buffers.
-              const float centerX = in.model[0] * 8.0f + in.model[8] * 8.0f + in.model[12];
-              const float centerZ = in.model[2] * 8.0f + in.model[10] * 8.0f + in.model[14];
-              const float extentX = 8.0f * (std::fabs(in.model[0]) + std::fabs(in.model[8]));
-              const float extentZ = 8.0f * (std::fabs(in.model[2]) + std::fabs(in.model[10]));
-              const float dx = std::max(std::fabs(in.viewPosTime[0] - centerX) - extentX, 0.0f);
-              const float dz = std::max(std::fabs(in.viewPosTime[2] - centerZ) - extentZ, 0.0f);
+              // RenderChunk's model matrix translation is the chunk-section origin.
+              // Compute horizontal distance to the nearest point on its transformed 16x16
+              // XZ bounds, rather than using the chunk center.
+              const float centerX = model[0] * 8.0f + model[8] * 8.0f + model[12];
+              const float centerZ = model[2] * 8.0f + model[10] * 8.0f + model[14];
+              const float extentX = 8.0f * (std::fabs(model[0]) + std::fabs(model[8]));
+              const float extentZ = 8.0f * (std::fabs(model[2]) + std::fabs(model[10]));
+              const float dx = std::max(std::fabs(camera[0] - centerX) - extentX, 0.0f);
+              const float dz = std::max(std::fabs(camera[2] - centerZ) - extentZ, 0.0f);
               return bladeCountForDistanceSquared(dx * dx + dz * dz);
           }
+          
+          namespace {
+          void multiplyMat4(const float a[16], const float b[16], float out[16]) noexcept {
+              // OpenGL column-major matrices: out = a * b.
+              for (int column = 0; column < 4; ++column) {
+                  for (int row = 0; row < 4; ++row) {
+                      out[column * 4 + row] =
+                          a[0 * 4 + row] * b[column * 4 + 0] +
+                          a[1 * 4 + row] * b[column * 4 + 1] +
+                          a[2 * 4 + row] * b[column * 4 + 2] +
+                          a[3 * 4 + row] * b[column * 4 + 3];
+                  }
+              }
+          }
           } // namespace
+          
+          bool chunkAabbVisibleInFrustum(const float model[16], const float view[16], const float proj[16]) noexcept {
+              if (!model || !view || !proj) return true; // missing camera data: fail open
+          
+              float viewModel[16], clip[16];
+              multiplyMat4(view, model, viewModel);
+              multiplyMat4(proj, viewModel, clip);
+          
+              // Extract the six OpenGL clip planes from rows of P*V*M. The tested local
+              // chunk-section AABB is conservatively padded for tall, leaning grass.
+              float planes[6][4] = {};
+              const float rows[4][4] = {
+                  {clip[0], clip[4], clip[8], clip[12]},
+                  {clip[1], clip[5], clip[9], clip[13]},
+                  {clip[2], clip[6], clip[10], clip[14]},
+                  {clip[3], clip[7], clip[11], clip[15]},
+              };
+              for (int component = 0; component < 4; ++component) {
+                  planes[0][component] = rows[3][component] + rows[0][component]; // left
+                  planes[1][component] = rows[3][component] - rows[0][component]; // right
+                  planes[2][component] = rows[3][component] + rows[1][component]; // bottom
+                  planes[3][component] = rows[3][component] - rows[1][component]; // top
+                  planes[4][component] = rows[3][component] + rows[2][component]; // near
+                  planes[5][component] = rows[3][component] - rows[2][component]; // far
+              }
+          
+              constexpr float minX = -1.0f, minY = -0.35f, minZ = -1.0f;
+              constexpr float maxX = 17.0f, maxY = 17.8f, maxZ = 17.0f;
+              for (const auto &plane : planes) {
+                  const float x = plane[0] >= 0.0f ? maxX : minX;
+                  const float y = plane[1] >= 0.0f ? maxY : minY;
+                  const float z = plane[2] >= 0.0f ? maxZ : minZ;
+                  const float distance = plane[0] * x + plane[1] * y + plane[2] * z + plane[3];
+                  if (!std::isfinite(distance)) return true; // invalid matrix: don't hide terrain
+                  if (distance < 0.0f) return false;          // positive vertex is outside
+              }
+              return true;
+          }
           
           bool GlApi::complete() const {
               return createShader && shaderSource && compileShader && getShaderiv && getShaderInfoLog && deleteShader && createProgram &&
                      attachShader && linkProgram && getProgramiv && getProgramInfoLog && deleteProgram && useProgram && getUniformLocation &&
-                     uniform1i && uniform4fv && uniformMatrix4fv && genVertexArrays && deleteVertexArrays && bindVertexArray &&
+                     uniform1i && uniform4fv && uniformMatrix4fv && genTextures && deleteTextures && activeTexture && bindTexture && texImage2D && texParameteri &&
+                     genVertexArrays && deleteVertexArrays && bindVertexArray &&
                      genBuffers && deleteBuffers && bindBuffer && bufferData && vertexAttribPointer && enableVertexAttribArray &&
                      vertexAttribDivisor && drawElementsInstanced && getIntegerv && isEnabled && enable && disable && getError;
           }
           
+          bool GlApi::computeComplete() const {
+              return complete() && bindBufferBase && dispatchCompute && memoryBarrier && drawElementsIndirect && getIntegeri_v;
+          }
+          
           const char *BladeRenderer::vertexSource() { return kVsSrc; }
           const char *BladeRenderer::fragmentSource() { return kFsSrc; }
+          const char *BladeRenderer::computeSource() { return kComputeSrc; }
+          const char *BladeRenderer::computeVertexSource() { return kComputeVsSrc; }
+          const char *BladeRenderer::computeFragmentSource() { return kComputeFsSrc; }
+          const char *BladeRenderer::computeCullSource() { return kComputeCullSrc; }
+          const char *BladeRenderer::computeFinalizeSource() { return kComputeFinalizeSrc; }
           
           bool BladeRenderer::init(const GlApi &api, std::string &error) {
               mApi = api;
@@ -3694,7 +4473,9 @@ jobs:
                   if (!ok) {
                       char log[1024] = {};
                       mApi.getShaderInfoLog(shader, sizeof(log) - 1, nullptr, log);
-                      error = std::string(type == kVertexShader ? "blade vertex shader: " : "blade fragment shader: ") + log;
+                      const char *kind = type == kVertexShader ? "blade vertex shader: " :
+                                         type == kFragmentShader ? "blade fragment shader: " : "blade compute shader: ";
+                      error = std::string(kind) + log;
                       mApi.deleteShader(shader);
                       return false;
                   }
@@ -3758,7 +4539,10 @@ jobs:
                       0,1,2, 1,3,2,
                       2,3,4, 3,5,4,
                       4,5,6, 5,7,6,
-                      6,7,8
+                      6,7,8, 7,9,8,
+                      8,9,10, 9,11,10,
+                      10,11,12, 11,13,12,
+                      12,13,14
                   };
                   for (int j = 0; j < kHighIndicesPerBlade; ++j)
                       highIndices[at + j] = static_cast<uint16_t>(base + pattern[j]);
@@ -3807,6 +4591,117 @@ jobs:
               mApi.enableVertexAttribArray(5);
               mApi.vertexAttribDivisor(5, 1);
           
+              // GPU-driven blade generation is enabled only when the active EGL context
+              // exposes GLES 3.1 compute + SSBO + indirect draw. The CPU-instanced path
+              // remains a fallback if any shader or entry point fails to initialize.
+              mComputeReady = false;
+              mComputeError.clear();
+              if (mApi.computeComplete()) {
+                  auto buildComputeProgram = [&](const char *source, GLuint &outProgram) -> bool {
+                      GLuint shader = 0;
+                      if (!compile(kComputeShader, source, shader)) return false;
+                      const GLuint candidate = mApi.createProgram();
+                      if (!candidate) { mApi.deleteShader(shader); mComputeError = "glCreateProgram failed for compute stage"; return false; }
+                      mApi.attachShader(candidate, shader);
+                      mApi.linkProgram(candidate);
+                      mApi.deleteShader(shader);
+                      GLint linked = 0;
+                      mApi.getProgramiv(candidate, kLinkStatus, &linked);
+                      if (!linked) {
+                          char log[1024] = {};
+                          mApi.getProgramInfoLog(candidate, sizeof(log)-1, nullptr, log);
+                          mComputeError = std::string("compute program link: ") + log;
+                          mApi.deleteProgram(candidate);
+                          return false;
+                      }
+                      outProgram = candidate;
+                      return true;
+                  };
+                  auto buildComputeRenderProgram = [&]() -> bool {
+                      GLuint vertex = 0, fragment = 0;
+                      if (!compile(kVertexShader, kComputeVsSrc, vertex)) return false;
+                      if (!compile(kFragmentShader, kComputeFsSrc, fragment)) { mApi.deleteShader(vertex); return false; }
+                      const GLuint candidate = mApi.createProgram();
+                      if (!candidate) { mApi.deleteShader(vertex); mApi.deleteShader(fragment); mComputeError = "glCreateProgram failed for compute blade renderer"; return false; }
+                      mApi.attachShader(candidate, vertex);
+                      mApi.attachShader(candidate, fragment);
+                      mApi.linkProgram(candidate);
+                      mApi.deleteShader(vertex);
+                      mApi.deleteShader(fragment);
+                      GLint linked = 0;
+                      mApi.getProgramiv(candidate, kLinkStatus, &linked);
+                      if (!linked) {
+                          char log[1024] = {};
+                          mApi.getProgramInfoLog(candidate, sizeof(log)-1, nullptr, log);
+                          mComputeError = std::string("compute blade render program link: ") + log;
+                          mApi.deleteProgram(candidate);
+                          return false;
+                      }
+                      mComputeRenderProgram = candidate;
+                      return true;
+                  };
+          
+                  bool built = buildComputeProgram(kComputeSrc, mComputeProgram) &&
+                               buildComputeProgram(kComputeCullSrc, mComputeCullProgram) &&
+                               buildComputeProgram(kComputeFinalizeSrc, mComputeFinalizeProgram) &&
+                               buildComputeRenderProgram();
+                  if (!built && mComputeError.empty())
+                      mComputeError = error.empty() ? "compute shader or render-program initialization failed" : error;
+                  if (built) {
+                      mComputeParamsLoc = mApi.getUniformLocation(mComputeProgram, "uParams");
+                      mComputeWindLoc = mApi.getUniformLocation(mComputeProgram, "uWind");
+                      mCullPlanesLoc = mApi.getUniformLocation(mComputeCullProgram, "uFrustumPlanes[0]");
+                      mCullCameraFarLoc = mApi.getUniformLocation(mComputeCullProgram, "uCameraFar");
+                      mCullWindLoc = mApi.getUniformLocation(mComputeCullProgram, "uWindTimeDirection");
+                      mCullParamsLoc = mApi.getUniformLocation(mComputeCullProgram, "uCullParams");
+                      mCullWindSamplerLoc = mApi.getUniformLocation(mComputeCullProgram, "s_WindNoise");
+                      mCullWindEnabledLoc = mApi.getUniformLocation(mComputeCullProgram, "uWindNoiseEnabled");
+                      mFinalizeIndexCountLoc = mApi.getUniformLocation(mComputeFinalizeProgram, "uIndexCount");
+                      for (int i=0; i<uCount; ++i) mComputeRenderU[i] = mApi.getUniformLocation(mComputeRenderProgram, kUniformNames[i]);
+                      built = mComputeParamsLoc >= 0 && mComputeWindLoc >= 0 &&
+                              mCullPlanesLoc >= 0 && mCullCameraFarLoc >= 0 && mCullWindLoc >= 0 &&
+                              mCullParamsLoc >= 0 && mCullWindSamplerLoc >= 0 && mCullWindEnabledLoc >= 0 &&
+                              mFinalizeIndexCountLoc >= 0 && mComputeRenderU[uView] >= 0 &&
+                              mComputeRenderU[uProj] >= 0 && mComputeRenderU[uBlade] >= 0;
+                      if (!built) mComputeError = "one or more required generation/cull/finalize/render uniforms were optimized away";
+                  }
+                  if (built) {
+                      mComputeReady = true;
+                      for (auto &cache : mComputeCaches) cache.clear();
+                  } else {
+                      if (mComputeProgram) mApi.deleteProgram(mComputeProgram);
+                      if (mComputeRenderProgram) mApi.deleteProgram(mComputeRenderProgram);
+                      if (mComputeCullProgram) mApi.deleteProgram(mComputeCullProgram);
+                      if (mComputeFinalizeProgram) mApi.deleteProgram(mComputeFinalizeProgram);
+                      mComputeProgram = mComputeRenderProgram = mComputeCullProgram = mComputeFinalizeProgram = 0;
+                  }
+              } else {
+                  mComputeError = "active GL context lacks one or more GLES 3.1 compute/SSBO/indirect entry points";
+              }
+          
+              // Upload a tiny tileable RG8 Perlin field once. The compute cull pass samples
+              // it once per visible blade and writes the result to a compact wind SSBO.
+              // This avoids repeating noise texture reads for every vertex of a blade.
+              {
+                  GLint oldActive = static_cast<GLint>(kTexture0);
+                  mApi.getIntegerv(kActiveTexture, &oldActive);
+                  mApi.activeTexture(kTexture0 + kWindTextureUnit);
+                  GLint oldBinding = 0;
+                  mApi.getIntegerv(kTextureBinding2D, &oldBinding);
+                  mApi.genTextures(1, &mWindNoiseTexture);
+                  if (mWindNoiseTexture) {
+                      const auto pixels = makeWindNoiseImage();
+                      mApi.bindTexture(kTexture2D, mWindNoiseTexture);
+                      mApi.texParameteri(kTexture2D, kTextureMinFilter, static_cast<GLint>(kLinear));
+                      mApi.texParameteri(kTexture2D, kTextureMagFilter, static_cast<GLint>(kLinear));
+                      mApi.texParameteri(kTexture2D, kTextureWrapS, static_cast<GLint>(kRepeat));
+                      mApi.texParameteri(kTexture2D, kTextureWrapT, static_cast<GLint>(kRepeat));
+                      mApi.texImage2D(kTexture2D, 0, static_cast<GLint>(kRg8), 128, 128, 0, kRg, kUnsignedByte, pixels.data());
+                  }
+                  mApi.bindTexture(kTexture2D, static_cast<GLuint>(oldBinding));
+                  mApi.activeTexture(static_cast<GLenum>(oldActive));
+              }
+          
               mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(previousArray));
               mApi.bindVertexArray(static_cast<GLuint>(previousVao));
               mProgram = program;
@@ -3822,26 +4717,236 @@ jobs:
               mPackedInstanceBuffer = 0;
               mVao = 0;
               mProgram = 0;
+              mComputeProgram = mComputeRenderProgram = mComputeCullProgram = mComputeFinalizeProgram = 0;
+              mWindNoiseTexture = 0;
+              for (auto &lod : mComputeCaches) lod.clear();
+              mComputeReady = false;
               mFrameUploaded = 0xFFFFFFFFu;
+          }
+          
+          bool BladeRenderer::drawCompute(const DrawInput &in) {
+              if (!mComputeReady || !in.packedQuads || in.packedQuadCount == 0) return false;
+              const bool highLod = in.bladeCount == 46;
+              const int verticesPerBlade = highLod ? kHighVerticesPerBlade : kLowVerticesPerBlade;
+              const int indicesPerBlade = highLod ? kHighIndicesPerBlade : kLowIndicesPerBlade;
+              constexpr uint32_t maxQuadsPerTile = kComputeMaxQuadsPerTile;
+              const size_t lodIndex = computeLodIndex(in.bladeCount);
+              auto &tileCaches = mComputeCaches[lodIndex];
+              const uint32_t tileCount = (in.packedQuadCount + maxQuadsPerTile - 1u) / maxQuadsPerTile;
+              if (tileCaches.size() < tileCount) tileCaches.resize(tileCount);
+          
+              GLint previousVao = 0, previousArray = 0, previousStorage = 0, previousIndirect = 0;
+              GLint previousIndexed[4] = {};
+              GLint previousActiveTexture = static_cast<GLint>(kTexture0), previousWindBinding = 0;
+              mApi.getIntegerv(kVertexArrayBinding, &previousVao);
+              mApi.getIntegerv(kArrayBufferBinding, &previousArray);
+              mApi.getIntegerv(kShaderStorageBufferBinding, &previousStorage);
+              mApi.getIntegerv(kDrawIndirectBufferBinding, &previousIndirect);
+              for (GLuint binding = 0; binding < 4; ++binding)
+                  mApi.getIntegeri_v(kShaderStorageBufferBinding, binding, &previousIndexed[binding]);
+              mApi.getIntegerv(kActiveTexture, &previousActiveTexture);
+              mApi.activeTexture(kTexture0 + kWindTextureUnit);
+              mApi.getIntegerv(kTextureBinding2D, &previousWindBinding);
+              if (mWindNoiseTexture) mApi.bindTexture(kTexture2D, mWindNoiseTexture);
+          
+              const bool cull = mApi.isEnabled(kCullFace) != 0;
+              mApi.bindVertexArray(mVao);
+          
+              // The base record buffer is generated only when the source tile changes.
+              // Current-camera frustum compaction and wind sampling happen every frame,
+              // so turning the camera never changes the cached world-space blade layout.
+              const float computeWind[4] = {0.82f, 0.57f, 0.0f, 0.95f};
+              mApi.useProgram(mComputeProgram);
+              mApi.uniform4fv(mComputeWindLoc, 1, computeWind);
+          
+              float frustumPlanes[24]{};
+              makeFrustumPlanes(in.view, in.proj, frustumPlanes);
+              const float cameraFar[4] = {in.viewPosTime[0], in.viewPosTime[1], in.viewPosTime[2], 72.0f};
+              const float windTimeDirection[4] = {in.time, computeWind[0], computeWind[1], 0.0080f};
+          
+              bool anyTileDrawn = false;
+              for (uint32_t tile = 0; tile < tileCount; ++tile) {
+                  const uint32_t first = tile * maxQuadsPerTile;
+                  const uint32_t quadCount = std::min(maxQuadsPerTile, in.packedQuadCount - first);
+                  const uint32_t candidateCount = quadCount * static_cast<uint32_t>(in.bladeCount);
+                  if (candidateCount == 0) continue;
+                  const uint64_t inputBytes = static_cast<uint64_t>(quadCount) * sizeof(PackedGrassQuad);
+                  const uint64_t outputBytes = static_cast<uint64_t>(candidateCount) * sizeof(GpuBladeData);
+                  const uint64_t visibleIndexBytes = static_cast<uint64_t>(candidateCount) * sizeof(uint32_t);
+                  const uint64_t visibleWindBytes = static_cast<uint64_t>(candidateCount) * sizeof(float) * 4u;
+                  if (inputBytes > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
+                      outputBytes > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
+                      visibleIndexBytes > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max()) ||
+                      visibleWindBytes > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) {
+                      anyTileDrawn = false;
+                      break;
+                  }
+          
+                  ComputeTileCache &cache = tileCaches[tile];
+                  const uint64_t contentHash = hashComputeTile(in.packedQuads + first, quadCount,
+                                                               in.bladeCount, in.heightScale);
+                  const bool cacheHit = cache.valid && cache.contentHash == contentHash &&
+                                        cache.quadCount == quadCount;
+          
+                  const bool buffersComplete = cache.outputBuffer && cache.visibleIndexBuffer &&
+                                               cache.visibleWindBuffer && cache.counterBuffer && cache.indirectBuffer;
+                  if (!buffersComplete) {
+                      // Recreate all members together so a partially allocated cache entry
+                      // can never be mistaken for a complete one.
+                      GLuint oldBuffers[5] = {cache.outputBuffer, cache.visibleIndexBuffer,
+                                              cache.visibleWindBuffer, cache.counterBuffer, cache.indirectBuffer};
+                      for (GLuint id : oldBuffers) if (id) mApi.deleteBuffers(1, &id);
+                      cache.outputBuffer = cache.visibleIndexBuffer = cache.visibleWindBuffer = 0;
+                      cache.counterBuffer = cache.indirectBuffer = 0;
+                      cache.valid = false;
+                      GLuint generated[5] = {};
+                      mApi.genBuffers(5, generated);
+                      cache.outputBuffer = generated[0];
+                      cache.visibleIndexBuffer = generated[1];
+                      cache.visibleWindBuffer = generated[2];
+                      cache.counterBuffer = generated[3];
+                      cache.indirectBuffer = generated[4];
+                      if (!cache.outputBuffer || !cache.visibleIndexBuffer || !cache.visibleWindBuffer ||
+                          !cache.counterBuffer || !cache.indirectBuffer) {
+                          for (GLuint id : generated) if (id) mApi.deleteBuffers(1, &id);
+                          cache.outputBuffer = cache.visibleIndexBuffer = cache.visibleWindBuffer = 0;
+                          cache.counterBuffer = cache.indirectBuffer = 0;
+                          cache.valid = false;
+                          continue;
+                      }
+                  }
+          
+                  if (!cacheHit) {
+                      gComputeCacheMisses.fetch_add(1, std::memory_order_relaxed);
+                      // Stage 1: generate immutable world-anchored blade records once.
+                      mApi.bindBuffer(kShaderStorageBuffer, mPackedInstanceBuffer);
+                      mApi.bufferData(kShaderStorageBuffer, static_cast<std::ptrdiff_t>(inputBytes),
+                                      in.packedQuads + first, kStreamDraw);
+                      mApi.bindBufferBase(kShaderStorageBuffer, 0, mPackedInstanceBuffer);
+          
+                      mApi.bindBuffer(kShaderStorageBuffer, cache.outputBuffer);
+                      mApi.bufferData(kShaderStorageBuffer, static_cast<std::ptrdiff_t>(outputBytes), nullptr, kDynamicDraw);
+                      mApi.bindBuffer(kShaderStorageBuffer, cache.visibleIndexBuffer);
+                      mApi.bufferData(kShaderStorageBuffer, static_cast<std::ptrdiff_t>(visibleIndexBytes), nullptr, kDynamicDraw);
+                      mApi.bindBuffer(kShaderStorageBuffer, cache.visibleWindBuffer);
+                      mApi.bufferData(kShaderStorageBuffer, static_cast<std::ptrdiff_t>(visibleWindBytes), nullptr, kDynamicDraw);
+                      mApi.bindBuffer(kShaderStorageBuffer, cache.counterBuffer);
+                      const uint32_t zero = 0;
+                      mApi.bufferData(kShaderStorageBuffer, sizeof(zero), &zero, kDynamicDraw);
+                      mApi.bindBuffer(kDrawIndirectBuffer, cache.indirectBuffer);
+                      const uint32_t emptyArgs[5] = {static_cast<uint32_t>(indicesPerBlade), 0u, 0u, 0u, 0u};
+                      mApi.bufferData(kDrawIndirectBuffer, sizeof(emptyArgs), emptyArgs, kDynamicDraw);
+          
+                      mApi.bindBufferBase(kShaderStorageBuffer, 1, cache.outputBuffer);
+                      const float params[4] = {static_cast<float>(quadCount), static_cast<float>(in.bladeCount),
+                                               in.heightScale, static_cast<float>(candidateCount)};
+                      mApi.useProgram(mComputeProgram);
+                      mApi.uniform4fv(mComputeParamsLoc, 1, params);
+                      mApi.dispatchCompute((candidateCount + 63u) / 64u, 1u, 1u);
+                      mApi.memoryBarrier(kShaderStorageBarrierBit);
+                      cache.contentHash = contentHash;
+                      cache.quadCount = quadCount;
+                      cache.valid = true;
+                      gComputeDispatches.fetch_add(1, std::memory_order_relaxed);
+                  } else {
+                      gComputeCacheHits.fetch_add(1, std::memory_order_relaxed);
+                  }
+          
+                  // Stage 2: per-blade culling + visible-index compaction + one wind
+                  // sample per surviving blade. This list is intentionally rebuilt for
+                  // the current view; the underlying blade records and random seeds stay
+                  // unchanged when the player turns or walks.
+                  mApi.bindBuffer(kShaderStorageBuffer, cache.counterBuffer);
+                  const uint32_t zero = 0;
+                  mApi.bufferData(kShaderStorageBuffer, sizeof(zero), &zero, kDynamicDraw);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 0, cache.outputBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 1, cache.visibleIndexBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 2, cache.counterBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 3, cache.visibleWindBuffer);
+                  mApi.useProgram(mComputeCullProgram);
+                  mApi.uniform4fv(mCullPlanesLoc, 6, frustumPlanes);
+                  mApi.uniform4fv(mCullCameraFarLoc, 1, cameraFar);
+                  mApi.uniform4fv(mCullWindLoc, 1, windTimeDirection);
+                  const float cullParams[4] = {static_cast<float>(candidateCount), 0.0f, 0.0f, 0.0f};
+                  mApi.uniform4fv(mCullParamsLoc, 1, cullParams);
+                  if (mCullWindSamplerLoc >= 0) mApi.uniform1i(mCullWindSamplerLoc, static_cast<GLint>(kWindTextureUnit));
+                  if (mCullWindEnabledLoc >= 0) mApi.uniform1i(mCullWindEnabledLoc, mWindNoiseTexture ? 1 : 0);
+                  mApi.dispatchCompute((candidateCount + 63u) / 64u, 1u, 1u);
+                  mApi.memoryBarrier(kShaderStorageBarrierBit);
+                  gComputeCullDispatches.fetch_add(1, std::memory_order_relaxed);
+                  gComputeCandidatesTested.fetch_add(candidateCount, std::memory_order_relaxed);
+          
+                  // Stage 3: transfer the GPU compacted count into the indirect command.
+                  mApi.useProgram(mComputeFinalizeProgram);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 2, cache.counterBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 3, cache.indirectBuffer);
+                  mApi.uniform1i(mFinalizeIndexCountLoc, indicesPerBlade);
+                  mApi.dispatchCompute(1u, 1u, 1u);
+                  mApi.memoryBarrier(kShaderStorageBarrierBit | kCommandBarrierBit);
+          
+                  // Stage 4: draw only compacted visible blades. The renderer reads the
+                  // cached record by compact index and the one-per-blade wind sample.
+                  const float bladeParams[4] = {in.time, static_cast<float>(verticesPerBlade), computeWind[0], computeWind[1]};
+                  mApi.useProgram(mComputeRenderProgram);
+                  mApi.uniformMatrix4fv(mComputeRenderU[uView], 1, 0, in.view);
+                  mApi.uniformMatrix4fv(mComputeRenderU[uProj], 1, 0, in.proj);
+                  if (mComputeRenderU[uSubPixel] >= 0) mApi.uniform4fv(mComputeRenderU[uSubPixel], 1, in.subPixel);
+                  if (mComputeRenderU[uFogCtl] >= 0) mApi.uniform4fv(mComputeRenderU[uFogCtl], 1, in.fogCtl);
+                  if (mComputeRenderU[uMeshCtx] >= 0) mApi.uniform4fv(mComputeRenderU[uMeshCtx], 1, in.meshCtx);
+                  if (mComputeRenderU[uViewPosTime] >= 0) mApi.uniform4fv(mComputeRenderU[uViewPosTime], 1, in.viewPosTime);
+                  if (mComputeRenderU[uFogAlpha] >= 0) mApi.uniform4fv(mComputeRenderU[uFogAlpha], 1, in.fogAlpha);
+                  if (mComputeRenderU[uFogColor] >= 0) mApi.uniform4fv(mComputeRenderU[uFogColor], 1, in.fogColor);
+                  if (mComputeRenderU[uLightmap] >= 0) mApi.uniform1i(mComputeRenderU[uLightmap], in.lightmapUnit);
+                  mApi.uniform4fv(mComputeRenderU[uBlade], 1, bladeParams);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 0, cache.outputBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 1, cache.visibleIndexBuffer);
+                  mApi.bindBufferBase(kShaderStorageBuffer, 3, cache.visibleWindBuffer);
+                  mApi.bindBuffer(kElementArrayBuffer, highLod ? mBladeIndexBufferHigh : mBladeIndexBufferLow);
+                  mApi.bindBuffer(kDrawIndirectBuffer, cache.indirectBuffer);
+                  if (cull) mApi.disable(kCullFace);
+                  mApi.drawElementsIndirect(kTriangles, kUnsignedShort, nullptr);
+                  if (cull) mApi.enable(kCullFace);
+                  gComputeIndirectDraws.fetch_add(1, std::memory_order_relaxed);
+                  anyTileDrawn = true;
+              }
+          
+              mApi.bindVertexArray(static_cast<GLuint>(previousVao));
+              mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(previousArray));
+              mApi.bindBuffer(kShaderStorageBuffer, static_cast<GLuint>(previousStorage));
+              mApi.bindBuffer(kDrawIndirectBuffer, static_cast<GLuint>(previousIndirect));
+              for (GLuint binding = 0; binding < 4; ++binding)
+                  mApi.bindBufferBase(kShaderStorageBuffer, binding, static_cast<GLuint>(previousIndexed[binding]));
+              mApi.bindTexture(kTexture2D, static_cast<GLuint>(previousWindBinding));
+              mApi.activeTexture(static_cast<GLenum>(previousActiveTexture));
+              mApi.useProgram(in.restoreProgram);
+              return anyTileDrawn;
           }
           
           bool BladeRenderer::draw(const DrawInput &in) {
               if (!mProgram || !mVao || !mBladeIndexBufferHigh || !mBladeIndexBufferLow || !mPackedInstanceBuffer) return false;
               if (!in.model || !in.view || !in.proj || !in.subPixel || !in.fogCtl || !in.meshCtx ||
-                  !in.viewPosTime || !in.fogAlpha || !in.fogColor || in.bladeCount != kBladeCount ||
+                  !in.viewPosTime || !in.fogAlpha || !in.fogColor ||
+                  (in.bladeCount != 46 && in.bladeCount != 30 && in.bladeCount != 16 && in.bladeCount != 8) ||
                   !in.packedQuads || in.packedQuadCount == 0 || in.bladeCount < 1 || in.restoreProgram == 0) return false;
               if (in.packedQuadCount > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max())) return false;
-              const uint64_t uploadBytes64 = static_cast<uint64_t>(in.packedQuadCount) * sizeof(PackedGrassQuad);
-              if (uploadBytes64 == 0 || uploadBytes64 > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) return false;
           
-              GLint previousVao = 0, previousArray = 0;
-              mApi.getIntegerv(kVertexArrayBinding, &previousVao);
-              mApi.getIntegerv(kArrayBufferBinding, &previousArray);
-              const bool cull = mApi.isEnabled(kCullFace) != 0;
-          
-              mApi.useProgram(mProgram);
-              if (in.frameId != mFrameUploaded) {
-                  mFrameUploaded = in.frameId;
+              bool drawn = false;
+              if (mComputeReady) drawn = drawCompute(in);
+              if (!drawn) {
+                  // A compute-cache buffer allocation or draw failure must not make the
+                  // grass disappear. Fall back to the ordinary instanced curved shader.
+                  const uint64_t uploadBytes64 = static_cast<uint64_t>(in.packedQuadCount) * sizeof(PackedGrassQuad);
+                  if (uploadBytes64 == 0 || uploadBytes64 > static_cast<uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())) return false;
+                  GLint previousVao = 0, previousArray = 0;
+                  mApi.getIntegerv(kVertexArrayBinding, &previousVao);
+                  mApi.getIntegerv(kArrayBufferBinding, &previousArray);
+                  const bool cull = mApi.isEnabled(kCullFace) != 0;
+                  mApi.useProgram(mProgram);
+                  const int verticesPerBlade = in.bladeCount == 46 ? kHighVerticesPerBlade : kLowVerticesPerBlade;
+                  const int indicesPerBlade = verticesPerBlade == kHighVerticesPerBlade ? kHighIndicesPerBlade : kLowIndicesPerBlade;
+                  const GLsizei lodIndexCount = static_cast<GLsizei>(in.bladeCount * indicesPerBlade);
+                  const float bladeParams[4] = {in.time, static_cast<float>(in.bladeCount), in.heightScale,
+                                                static_cast<float>(verticesPerBlade)};
                   mApi.uniformMatrix4fv(mU[uView], 1, 0, in.view);
                   mApi.uniformMatrix4fv(mU[uProj], 1, 0, in.proj);
                   mApi.uniform4fv(mU[uSubPixel], 1, in.subPixel);
@@ -3851,43 +4956,27 @@ jobs:
                   mApi.uniform4fv(mU[uFogAlpha], 1, in.fogAlpha);
                   mApi.uniform4fv(mU[uFogColor], 1, in.fogColor);
                   if (mU[uLightmap] >= 0) mApi.uniform1i(mU[uLightmap], in.lightmapUnit);
+                  mApi.uniform4fv(mU[uBlade], 1, bladeParams);
+                  mApi.uniformMatrix4fv(mU[uModel], 1, 0, in.model);
+                  mApi.bindVertexArray(mVao);
+                  mApi.bindBuffer(kElementArrayBuffer, verticesPerBlade == kHighVerticesPerBlade ? mBladeIndexBufferHigh : mBladeIndexBufferLow);
+                  mApi.bindBuffer(kArrayBuffer, mPackedInstanceBuffer);
+                  mApi.bufferData(kArrayBuffer, static_cast<std::ptrdiff_t>(uploadBytes64), in.packedQuads, kStreamDraw);
+                  if (cull) mApi.disable(kCullFace);
+                  mApi.drawElementsInstanced(kTriangles, lodIndexCount, kUnsignedShort, nullptr, static_cast<GLsizei>(in.packedQuadCount));
+                  if (cull) mApi.enable(kCullFace);
+                  mApi.bindVertexArray(static_cast<GLuint>(previousVao));
+                  mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(previousArray));
+                  mApi.useProgram(in.restoreProgram);
+                  drawn = true;
               }
-          
-              // High LOD (48 blades, 9 vertices) is retained close to the player. Every
-              // farther tier uses the Ghost-style low mesh (7 vertices / 5 triangles),
-              // while its requested blade count remains unchanged.
-              const int lodBladeCount = bladeCountForChunk(in);
-              const int verticesPerBlade = lodBladeCount == 48 ? kHighVerticesPerBlade : kLowVerticesPerBlade;
-              const int indicesPerBlade = verticesPerBlade == kHighVerticesPerBlade ? kHighIndicesPerBlade : kLowIndicesPerBlade;
-              const GLsizei lodIndexCount = static_cast<GLsizei>(lodBladeCount * indicesPerBlade);
-              const float bladeParams[4] = {in.time, static_cast<float>(lodBladeCount), in.heightScale,
-                                            static_cast<float>(verticesPerBlade)};
-              mApi.uniform4fv(mU[uBlade], 1, bladeParams);
-              mApi.uniformMatrix4fv(mU[uModel], 1, 0, in.model);
-          
-              // One packed stream covers every disjoint grass run from this source terrain
-              // draw. The old path looped each QuadRun and submitted a separate draw call;
-              // the device log showed roughly 40-54 runs per terrain hook.
-              mApi.bindVertexArray(mVao);
-              mApi.bindBuffer(kElementArrayBuffer,
-                              verticesPerBlade == kHighVerticesPerBlade ? mBladeIndexBufferHigh : mBladeIndexBufferLow);
-              mApi.bindBuffer(kArrayBuffer, mPackedInstanceBuffer);
-              mApi.bufferData(kArrayBuffer, static_cast<std::ptrdiff_t>(uploadBytes64), in.packedQuads, kStreamDraw);
-          
-              if (cull) mApi.disable(kCullFace);
-              mApi.drawElementsInstanced(kTriangles, lodIndexCount, kUnsignedShort, nullptr,
-                                         static_cast<GLsizei>(in.packedQuadCount));
-              if (cull) mApi.enable(kCullFace);
-          
-              mApi.bindVertexArray(static_cast<GLuint>(previousVao));
-              mApi.bindBuffer(kArrayBuffer, static_cast<GLuint>(previousArray));
-              mApi.useProgram(in.restoreProgram);
-              switch (lodBladeCount) {
-                  case 48: gLod48Chunks.fetch_add(1, std::memory_order_relaxed); break;
-                  case 40: gLod40Chunks.fetch_add(1, std::memory_order_relaxed); break;
-                  case 28: gLod28Chunks.fetch_add(1, std::memory_order_relaxed); break;
+              if (!drawn) return false;
+              switch (in.bladeCount) {
+                  case 46: gLod46Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                  case 30: gLod30Chunks.fetch_add(1, std::memory_order_relaxed); break;
                   case 16: gLod16Chunks.fetch_add(1, std::memory_order_relaxed); break;
-                  default: gLod8Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                  case 8: gLod8Chunks.fetch_add(1, std::memory_order_relaxed); break;
+                  default: gLod0Chunks.fetch_add(1, std::memory_order_relaxed); break;
               }
               return true;
           }
@@ -4089,20 +5178,30 @@ jobs:
           #include <iostream>
           
           int main(int argc, char **argv) {
-              if (argc != 3) {
-                  std::cerr << "usage: BladeShaderDump <vertex-output> <fragment-output>\n";
+              if (argc != 8) {
+                  std::cerr << "usage: BladeShaderDump <fallback-vertex> <fallback-fragment> <generate-compute> <compute-vertex> <compute-fragment> <cull-compute> <finalize-compute>\n";
                   return 2;
               }
               std::ofstream vs(argv[1], std::ios::binary);
               std::ofstream fs(argv[2], std::ios::binary);
-              if (!vs || !fs) {
-                  std::cerr << "could not open shader output files\n";
+              std::ofstream cs(argv[3], std::ios::binary);
+              std::ofstream cvs(argv[4], std::ios::binary);
+              std::ofstream cfs(argv[5], std::ios::binary);
+              std::ofstream culls(argv[6], std::ios::binary);
+              std::ofstream finalizer(argv[7], std::ios::binary);
+              if (!vs || !fs || !cs || !cvs || !cfs || !culls || !finalizer) {
+                  std::cerr << "could not open one or more shader output files\n";
                   return 1;
               }
               vs << gg::blade::BladeRenderer::vertexSource();
               fs << gg::blade::BladeRenderer::fragmentSource();
-              if (!vs.good() || !fs.good()) {
-                  std::cerr << "failed writing shader output files\n";
+              cs << gg::blade::BladeRenderer::computeSource();
+              cvs << gg::blade::BladeRenderer::computeVertexSource();
+              cfs << gg::blade::BladeRenderer::computeFragmentSource();
+              culls << gg::blade::BladeRenderer::computeCullSource();
+              finalizer << gg::blade::BladeRenderer::computeFinalizeSource();
+              if (!vs.good() || !fs.good() || !cs.good() || !cvs.good() || !cfs.good() || !culls.good() || !finalizer.good()) {
+                  std::cerr << "failed writing one or more shader outputs\n";
                   return 1;
               }
               return 0;
@@ -4111,7 +5210,9 @@ jobs:
           cat > 'tests/BladeLodTest.cpp' <<'GG_EMBEDDED_FILE_20'
           #include "blade/BladeRenderer.h"
           
+          #include <algorithm>
           #include <cmath>
+          #include <iterator>
           #include <cstdio>
           #include <limits>
           
@@ -4119,25 +5220,68 @@ jobs:
               using gg::blade::bladeCountForDistanceSquared;
               struct Case { float d2; int expected; const char *name; };
               const Case cases[] = {
-                  {0.0f, 48, "inside near chunk ring"},
-                  {255.9f, 48, "near chunk boundary keeps 48"},
-                  {256.1f, 40, "second chunk ring uses 40"},
-                  {1024.0f, 40, "32-block boundary keeps 40"},
-                  {1024.1f, 28, "third chunk ring uses 28"},
-                  {2304.0f, 28, "48-block boundary keeps 28"},
-                  {2304.1f, 16, "fourth chunk ring uses 16"},
-                  {5184.0f, 16, "72-block boundary keeps 16"},
-                  {5184.1f, 8, "outer chunk ring uses 8"},
-                  {std::numeric_limits<float>::quiet_NaN(), 48, "invalid distance fails safe to near tier"},
+                  {0.0f, 46, "inside near chunk ring keeps 46"},
+                  {255.9f, 46, "near chunk boundary keeps 46"},
+                  {256.1f, 30, "16-32 block ring uses 30"},
+                  {1024.0f, 30, "32-block boundary keeps 30"},
+                  {1024.1f, 16, "32-48 block ring uses 16"},
+                  {2304.0f, 16, "48-block boundary keeps 16"},
+                  {2304.1f, 8, "48-72 block ring uses 8"},
+                  {5184.0f, 8, "72-block boundary keeps 8"},
+                  {5184.1f, 0, "beyond 72 blocks disables grass"},
+                  {std::numeric_limits<float>::quiet_NaN(), 46, "invalid distance fails safe to near tier"},
               };
               for (const auto &test : cases) {
                   const int actual = bladeCountForDistanceSquared(test.d2);
                   if (actual != test.expected) {
-                      std::printf("FAIL %s: expected %d, got %d\n", test.name, test.expected, actual);
+                      std::printf("FAIL %s: expected %d, got %d\\n", test.name, test.expected, actual);
                       return 1;
                   }
               }
-              std::puts("BLADE DISTANCE LOD TESTS PASSED (8-chunk target: 48/40/28/16/8)");
+              std::puts("BLADE DISTANCE LOD TESTS PASSED (8-chunk target: 46/30/16/8/0)");
+          
+              float identity[16] = {};
+              identity[0] = identity[5] = identity[10] = identity[15] = 1.0f;
+              float projection[16] = {};
+              projection[0] = projection[5] = projection[10] = 0.125f;
+              projection[12] = projection[13] = projection[14] = -1.0f;
+              projection[15] = 1.0f;
+              if (!gg::blade::chunkAabbVisibleInFrustum(identity, identity, projection)) {
+                  std::puts("FAIL chunk intersecting the view frustum was culled");
+                  return 1;
+              }
+          
+              float outside[16];
+              std::copy(std::begin(identity), std::end(identity), std::begin(outside));
+              outside[12] = 40.0f;
+              if (gg::blade::chunkAabbVisibleInFrustum(outside, identity, projection)) {
+                  std::puts("FAIL chunk entirely beyond the right frustum plane was kept");
+                  return 1;
+              }
+              outside[12] = -40.0f;
+              if (gg::blade::chunkAabbVisibleInFrustum(outside, identity, projection)) {
+                  std::puts("FAIL chunk entirely beyond the left frustum plane was kept");
+                  return 1;
+              }
+              outside[12] = 0.0f;
+              outside[13] = 40.0f;
+              if (gg::blade::chunkAabbVisibleInFrustum(outside, identity, projection)) {
+                  std::puts("FAIL chunk entirely above the top frustum plane was kept");
+                  return 1;
+              }
+              outside[13] = 0.0f;
+              outside[14] = 40.0f;
+              if (gg::blade::chunkAabbVisibleInFrustum(outside, identity, projection)) {
+                  std::puts("FAIL chunk entirely beyond the far frustum plane was kept");
+                  return 1;
+              }
+          
+              const float camera[4] = {8.0f, 4.0f, 8.0f, 0.0f};
+              if (gg::blade::bladeCountForChunkBounds(identity, camera) != 46) {
+                  std::puts("FAIL close chunk did not retain the 46-blade LOD");
+                  return 1;
+              }
+              std::puts("CHUNK AABB FRUSTUM-CULL TESTS PASSED");
               return 0;
           }
           GG_EMBEDDED_FILE_20
@@ -4171,81 +5315,93 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           
-          # Stable world-space seeds never depend on camera position, frame or time.
-          grep -Fq 'vec3 worldCellOrigin = (u_model * vec4(mn.x, groundY, mn.z, 1.0)).xyz' src/blade/BladeRenderer.cpp
-          grep -Fq 'ivec3 cell = ivec3(floor(worldCellOrigin + vec3(0.5)))' src/blade/BladeRenderer.cpp
-          ! grep -Eq 'cameraDistance.*seed|ViewPositionAndTime.*seed|distanceSquared.*seed' src/blade/BladeRenderer.cpp
+          # Deterministic world-space identity: never seed blade placement with camera or time.
+          grep -Fq 'ivec2 worldCell=ivec2(floor(mn.xz+vec2(0.5)))' src/blade/BladeRenderer.cpp
+          grep -Fq 'uint blockSeed=hashCell(worldCell)' src/blade/BladeRenderer.cpp
+          grep -Fq 'uint latticeCell=(bladeId*17u+(blockSeed%48u))%48u' src/blade/BladeRenderer.cpp
+          grep -Fq 'vec2 jitter=(vec2(r0,r1)-0.5)*1.05;' src/blade/BladeRenderer.cpp
+          grep -Fq 'const float clumpScale=3.00;' src/blade/BladeRenderer.cpp
+          grep -Fq 'vec2 rootXZ=mix(candidate,nearestSite,0.22);' src/blade/BladeRenderer.cpp
+          grep -Fq 'uint64_t hashComputeTile' src/blade/BladeRenderer.cpp
+          ! grep -Eq 'cameraDistance.*seed|uViewProj.*seed|u_blade.x.*blockSeed' src/blade/BladeRenderer.cpp
           
-          # Fixed blade density and two-mesh LOD, preserving the full curved near leaf.
-          grep -Fq 'constexpr int kBladeCount = 48;' src/blade/BladeRenderer.cpp
-          grep -Fq 'constexpr int kHighVerticesPerBlade = 9;' src/blade/BladeRenderer.cpp
-          grep -Fq 'constexpr int kHighIndicesPerBlade = 21;' src/blade/BladeRenderer.cpp
-          grep -Fq 'constexpr int kLowVerticesPerBlade = 7;' src/blade/BladeRenderer.cpp
-          grep -Fq 'constexpr int kLowIndicesPerBlade = 15;' src/blade/BladeRenderer.cpp
-          grep -Fq 'return 40;' src/blade/BladeRenderer.cpp
-          grep -Fq 'return 28;' src/blade/BladeRenderer.cpp
-          grep -Fq 'return 16;' src/blade/BladeRenderer.cpp
-          grep -Fq 'return 8;' src/blade/BladeRenderer.cpp
-          grep -Fq 'in.bladeCount = 48;' src/GrassierGrass.cpp
+          # The 8-chunk LOD profile must match the requested blade counts exactly.
+          grep -Fq 'if (!std::isfinite(distanceSquared) || distanceSquared <= 16.0f * 16.0f) return 46;' src/blade/BladeRenderer.cpp
+          grep -Fq 'if (distanceSquared <= 32.0f * 32.0f) return 30;' src/blade/BladeRenderer.cpp
+          grep -Fq 'if (distanceSquared <= 48.0f * 48.0f) return 16;' src/blade/BladeRenderer.cpp
+          grep -Fq 'if (distanceSquared <= 72.0f * 72.0f) return 8;' src/blade/BladeRenderer.cpp
+          grep -Fq 'return 0;' src/blade/BladeRenderer.cpp
+          grep -Fq 'constexpr int kBatchLodCounts[5] = {46, 30, 16, 8, 0};' src/GrassierGrass.cpp
           
-          # Each source terrain draw's disjoint grass ranges are packed into one instance stream.
-          grep -Fq 'resolveQuadInstances' src/GrassierGrass.cpp
-          grep -Fq 'resolveArrayQuadInstances' src/GrassierGrass.cpp
-          grep -Fq 'std::shared_ptr<const std::vector<blade::PackedGrassQuad>> packedQuads' src/GrassierGrass.cpp
-          grep -Fq 'in.packedQuadCount = static_cast<uint32_t>(packedQuads->size())' src/GrassierGrass.cpp
-          grep -Fq 'mApi.drawElementsInstanced(kTriangles, lodIndexCount' src/blade/BladeRenderer.cpp
-          ! grep -Fq 'resolveQuadRuns' src/GrassierGrass.cpp
-          ! grep -Fq 'runs.push_back(QuadRun' src/GrassierGrass.cpp
-          ! grep -Fq 'for (std::size_t i = 0; i < inputCount' src/blade/BladeRenderer.cpp
+          # Real GPU visible compaction: per-blade frustum/distance tests, atomic append,
+          # explicit indirect argument finalization, and explicit texture LOD in compute.
+          grep -Fq 'const char *const kComputeCullSrc = R"GLSL(#version 310 es' src/blade/BladeRenderer.cpp
+          grep -Fq 'layout(std430,binding=1) writeonly buffer VisibleIndices' src/blade/BladeRenderer.cpp
+          grep -Fq 'atomicAdd(visibleCount,1u)' src/blade/BladeRenderer.cpp
+          grep -Fq 'visibleIndices[dst]=id;' src/blade/BladeRenderer.cpp
+          grep -Fq 'visibleWind[dst]=vec4(field,gust,0.0);' src/blade/BladeRenderer.cpp
+          grep -Fq 'textureLod(s_WindNoise,uv,0.0)' src/blade/BladeRenderer.cpp
+          grep -Fq 'in.time, computeWind[0], computeWind[1], 0.0080f' src/blade/BladeRenderer.cpp
+          grep -Fq 'command[1]=visibleCount;' src/blade/BladeRenderer.cpp
+          grep -Fq 'mApi.dispatchCompute(1u, 1u, 1u);' src/blade/BladeRenderer.cpp
+          grep -Fq 'mApi.drawElementsIndirect(kTriangles, kUnsignedShort, nullptr);' src/blade/BladeRenderer.cpp
+          grep -Fq 'mApi.bindBufferBase(kShaderStorageBuffer, 3, cache.visibleWindBuffer);' src/blade/BladeRenderer.cpp
           
-          # The static VAO captures all six per-instance attribute layouts once at init.
-          # Draws must not redo pointer/divisor setup for every chunk.
-          grep -Fq 'Attribute layout and divisors are VAO state' src/blade/BladeRenderer.cpp
-          grep -Fq 'mApi.vertexAttribDivisor(i, 1)' src/blade/BladeRenderer.cpp
-          ! sed -n '/bool BladeRenderer::draw(/,/^}/p' src/blade/BladeRenderer.cpp | grep -Eq 'vertexAttribPointer|enableVertexAttribArray|vertexAttribDivisor'
+          # Real two-channel world-space wind field; one sample per surviving blade, not per vertex.
+          grep -Fq 'std::vector<uint8_t> makeWindNoiseImage()' src/blade/BladeRenderer.cpp
+          grep -Fq 'mApi.texImage2D(kTexture2D, 0, static_cast<GLint>(kRg8)' src/blade/BladeRenderer.cpp
+          grep -Fq 'center.xz+=windSide*(flutter*.035*b.shape.z*windData.z*h*smoothstep(.04,1.0,t));' src/blade/BladeRenderer.cpp
+          grep -Fq 'time * 0.0080' tools/render_preview.py
+          grep -Fq 'textureLod(s_WindNoise,uv,0.0)' src/blade/BladeRenderer.cpp
+          ! grep -Fq 'texture(s_WindNoise,uv)' src/blade/BladeRenderer.cpp
           
-          # Runtime GL version and compute prerequisites are logged before any compute path is considered.
-          grep -Fq 'GL_CONTEXT vendor=' src/GrassierGrass.cpp
-          grep -Fq 'glDispatchCompute' src/GrassierGrass.cpp
-          grep -Fq 'Ghost-style compute path=' src/GrassierGrass.cpp
+          # Natural green gradient is shared by fallback and compute fragments; the preview uses the same palette.
+          [[ $(grep -Fc 'vec3 rootGreen = vec3(0.155, 0.285, 0.065);' src/blade/BladeRenderer.cpp) -eq 2 ]]
+          grep -Fq 'root = np.array([0.155, 0.285, 0.065])' tools/render_preview.py
+          grep -Fq 'middle = np.array([0.285, 0.475, 0.115])' tools/render_preview.py
+          grep -Fq 'tip = np.array([0.525, 0.675, 0.215])' tools/render_preview.py
+          grep -Fq 'uint32_t packedHue;' src/blade/BladeRenderer.cpp
+          grep -Fq 'uvec3 hue10=uvec3(b.packedHue&1023u' src/blade/BladeRenderer.cpp
+          grep -Fq 'sizeof(GpuBladeData) == 64' src/blade/BladeRenderer.cpp
+          grep -Fq 'offsetof(GpuBladeData, packedHue) == 60' src/blade/BladeRenderer.cpp
           
-          # Performance log distinguishes real GPU grass draws from the source runs merged into them.
-          grep -Fq 'gpuGrassDraws=%u mergedSourceRuns=%u mergeRatio=%.1fx' src/GrassierGrass.cpp
-          grep -Fq 'windowGrassSourceRuns.exchange' src/GrassierGrass.cpp
-          grep -Fq 'windowGrassPackedBytes.exchange' src/GrassierGrass.cpp
-          
-          # Existing cache invalidation / buffer mutation safety remains present.
+          # Chunk-level culling remains before source buffer inspection; buffer invalidation is per source mutation.
+          grep -Fq 'chunkAabbVisibleInFrustum(model, rec.viewMat, rec.proj)' src/GrassierGrass.cpp
+          grep -Fq 'queueFrameGrassBatch(in, *packedQuads, sourceRuns)' src/GrassierGrass.cpp
+          grep -Fq 'void flushFrameGrassBatch()' src/GrassierGrass.cpp
+          grep -Fq 'if (rec.alphaTest) return' src/GrassierGrass.cpp
           grep -Fq 'hasWritableBufferMap' src/GrassierGrass.cpp
-          grep -Fq 'gPersistentEboMaps' src/GrassierGrass.cpp
-          grep -Fq 'invalidateBufferCache(static_cast<GLuint>(bound))' src/GrassierGrass.cpp
-          ! grep -Fq 'drainGlErrors();' <(sed -n '/bool queryAttrib(/,/^}/p' src/GrassierGrass.cpp)
           
-          # Keep the vanilla alpha-test patch and reject the transparent distance-fade pass.
-          grep -Fq 'distanceFadedTransparentVertex' src/shader/ShaderPatcher.cpp
-          grep -Fq 'bool gg_grass_tint' src/shader/ShaderPatcher.cpp
-          grep -Fq 'transparent_vs.vert", true, false, "transparent"' tests/ShaderPatcherTest.cpp
+          # No old camera-dependent cache key or stale finalizer symbol.
+          ! grep -Fq 'mComputeViewProjLoc' src/blade/BladeRenderer.cpp
+          ! grep -Fq 'kFinalizeSrc' src/blade/BladeRenderer.cpp
+          ! grep -Fq 'glGetError();' <(sed -n '/bool queryAttrib(/,/^}/p' src/GrassierGrass.cpp)
           
-          echo 'V1.8 PACKED-CHUNK DRAW, STATIC VAO, LOD, STABLE-SEED, CACHE, AND GL-CAPABILITY REGRESSION TESTS PASSED'
+          echo 'V2.2 GPU GENERATION, PER-BLADE CULL/COMPACTION, INDIRECT FINALIZE, PERLIN WIND, NATURAL GREEN, WORLD-STABLE SEEDS, LOD AND CHUNK-CULL TESTS PASSED'
           GG_EMBEDDED_FILE_15
           cat > 'tools/render_preview.py' <<'GG_EMBEDDED_FILE_16'
           #!/usr/bin/env python3
-          """Offline VTK preview mirroring the fixed 48-blade curved-leaf shader.
+          """Offline VTK preview mirroring Grassier Grass v2.2 GPU blade equations.
           
-          The preview mirrors the shader's transformed-world block hash, 12 four-blade
-          clusters, shared tuft heading, 9 unique control vertices, 21 static triangle
-          indices, blade width, height, curvature and low-amplitude world-anchored wind. This is a geometry
-          preview only; it does not emulate Minecraft's lightmap or Android GPU.
+          This is a geometry preview, not the Minecraft renderer or a PowerVR benchmark.
+          It mirrors: stable absolute-world hashing, jittered Voronoi clump assignment,
+          per-blade attributes, cubic Bezier high/low blade profiles, edge-on widening,
+          world-anchored layered wind, and the same root/middle/tip colour gradient.
           Requires Python 3, NumPy and VTK 9.x.
           """
           from __future__ import annotations
-          import argparse, math
+          import argparse
+          import math
           from pathlib import Path
           import numpy as np
           import vtk
           
           
+          MASK32 = 0xFFFFFFFF
+          
+          
           def u32(v: int) -> int:
-              return v & 0xFFFFFFFF
+              return v & MASK32
           
           
           def pcg(v: int) -> int:
@@ -4259,170 +5415,339 @@ jobs:
               return (u32(h) >> 8) * (1.0 / 16777216.0)
           
           
+          def hash_cell(cx: int, cz: int) -> int:
+              return pcg(u32(cx * 0x8DA6B343) ^ u32(cz * 0xD8163841) ^ 0xCB1AB31F)
+          
+          
+          def value_noise(x: float, z: float) -> float:
+              ix, iz = math.floor(x), math.floor(z)
+              fx, fz = x - ix, z - iz
+              fx = fx * fx * (3.0 - 2.0 * fx)
+              fz = fz * fz * (3.0 - 2.0 * fz)
+              a = rnd(hash_cell(ix, iz))
+              b = rnd(hash_cell(ix + 1, iz))
+              c = rnd(hash_cell(ix, iz + 1))
+              d = rnd(hash_cell(ix + 1, iz + 1))
+              return (a * (1-fx) + b * fx) * (1-fz) + (c * (1-fx) + d * fx) * fz
+          
+          
+          def periodic_perlin(x: float, z: float, period: int) -> float:
+              ix, iz = math.floor(x), math.floor(z)
+              fx, fz = x - ix, z - iz
+              def wrap(v):
+                  return v % period
+              gradients = ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0),
+                           (0.70710678118, 0.70710678118), (-0.70710678118, 0.70710678118),
+                           (0.70710678118, -0.70710678118), (-0.70710678118, -0.70710678118))
+              def dot(gx, gz, dx, dz):
+                  g = gradients[hash_cell(wrap(gx), wrap(gz)) & 7]
+                  return g[0] * dx + g[1] * dz
+              n00 = dot(ix, iz, fx, fz)
+              n10 = dot(ix + 1, iz, fx - 1.0, fz)
+              n01 = dot(ix, iz + 1, fx, fz - 1.0)
+              n11 = dot(ix + 1, iz + 1, fx - 1.0, fz - 1.0)
+              def fade(t):
+                  return t*t*t*(t*(t*6.0 - 15.0) + 10.0)
+              u, v = fade(fx), fade(fz)
+              a = n00 + (n10 - n00) * u
+              b = n01 + (n11 - n01) * u
+              return max(0.0, min(1.0, 0.5 + (a + (b - a) * v) * 0.95))
+          
+          
+          def wind_field(root_xz, time: float, wind_dir):
+              # Same two-channel periodic Perlin field as the RG8 texture uploaded by C++.
+              uv = root_xz * 0.0030 - np.asarray(wind_dir) * (time * 0.0080)
+              broad = periodic_perlin(float(uv[0] * 4.0), float(uv[1] * 4.0), 4) * 2.0 - 1.0
+              detail = periodic_perlin(float(uv[0] * 12.0), float(uv[1] * 12.0), 12) * 2.0 - 1.0
+              gust = max(0.52, min(1.05, 0.80 + broad * 0.22))
+              return broad, detail, gust
+          
+          
           def smoothstep(a: float, b: float, x: float) -> float:
               t = max(0.0, min(1.0, (x-a)/(b-a)))
               return t*t*(3.0-2.0*t)
           
           
-          def terrain_height(x: float, y: float) -> float:
-              return (0.11 * math.sin(x * 0.34 + 0.2) + 0.075 * math.cos(y * 0.27)
-                      + 0.035 * math.sin((x + y) * 0.48))
+          def bezier(p0, p1, p2, p3, t: float):
+              s = 1.0 - t
+              return s*s*s*p0 + 3*s*s*t*p1 + 3*s*t*t*p2 + t*t*t*p3
           
           
-          def add_triangle(points, polys, colors, tri, color):
-              ids = vtk.vtkIdList()
-              for p in tri:
-                  ids.InsertNextId(points.InsertNextPoint(float(p[0]), float(p[1]), float(p[2])))
-              polys.InsertNextCell(ids)
-              colors.InsertNextTuple3(*[int(round(255.0 * float(np.clip(c, 0.0, 1.0)))) for c in color])
+          def bezier_derivative(p0, p1, p2, p3, t: float):
+              s = 1.0 - t
+              return 3*s*s*(p1-p0) + 6*s*t*(p2-p1) + 3*t*t*(p3-p2)
           
           
           def gradient(t: float):
-              root = np.array([0.22, 0.43, 0.34])
-              middle = np.array([0.39, 0.67, 0.53])
-              tip = np.array([0.61, 0.78, 0.64])
+              # Natural olive-to-fresh-green gradient; no extra texture sampling.
+              root = np.array([0.155, 0.285, 0.065])
+              middle = np.array([0.285, 0.475, 0.115])
+              tip = np.array([0.525, 0.675, 0.215])
               a = smoothstep(0.0, 0.68, t)
               b = smoothstep(0.66, 1.0, t)
               return (root*(1-a)+middle*a)*(1-b)+tip*b
           
           
+          def normalized(v):
+              n = float(np.linalg.norm(v))
+              return v / max(n, 1.0e-8)
+          
+          
+          def blade_attributes(bx: int, bz: int, blade_id: int, height_scale: float, wind_dir):
+              # Same absolute-world block seed and per-blade PCG streams as the compute shader.
+              block_seed = hash_cell(bx, bz)
+              seed = pcg(block_seed ^ u32(blade_id * 0x9E3779B9 + 0x68BC21EB))
+              r0 = rnd(seed)
+              r1 = rnd(pcg(seed ^ 0xA511E9B3))
+              r2 = rnd(pcg(seed ^ 0x63D83595))
+              r3 = rnd(pcg(seed ^ 0xB5297A4D))
+              r4 = rnd(pcg(seed ^ 0x1B56C4E9))
+              r5 = rnd(pcg(seed ^ 0x967A889B))
+          
+              # Jittered 8x6 candidate lattice, permuted per absolute world block. This
+              # prevents big accidental holes while the Voronoi field still creates
+              # natural, uneven clusters. The first 30/16/8 blade IDs stay well spread.
+              lattice_cell = (blade_id * 17 + (block_seed % 48)) % 48
+              gx, gz = lattice_cell % 8, lattice_cell // 8
+              jitter = np.array([r0, r1]) - 0.5
+              candidate = np.array([bx, bz], dtype=float) + (np.array([gx, gz]) + 0.5 + jitter*1.05) / np.array([8.0, 6.0])
+              clump_scale = 3.00
+              base_x, base_z = math.floor(candidate[0]*clump_scale), math.floor(candidate[1]*clump_scale)
+              nearest_d = 1.0e20
+              nearest_site = candidate.copy()
+              clump_seed = 0
+              for dz in (-1, 0, 1):
+                  for dx in (-1, 0, 1):
+                      sx, sz = base_x + dx, base_z + dz
+                      h = hash_cell(sx, sz)
+                      jx = rnd(pcg(h ^ 0xA511E9B3))
+                      jz = rnd(pcg(h ^ 0x63D83595))
+                      site = (np.array([sx, sz]) + np.array([0.20, 0.20]) + 0.60*np.array([jx, jz])) / clump_scale
+                      delta = site - candidate
+                      d = float(np.dot(delta, delta))
+                      if d < nearest_d:
+                          nearest_d = d
+                          nearest_site = site
+                          clump_seed = h
+          
+              root_xz = candidate*(1.0-0.22) + nearest_site*0.22
+              clump_rand = rnd(pcg(clump_seed ^ 0xB5297A4D))
+              clump_angle = (clump_rand - 0.5) * 2.10
+              wx, wz = wind_dir
+              ca, sa = math.cos(clump_angle), math.sin(clump_angle)
+              clump_dir = normalized(np.array([wx*ca - wz*sa, wx*sa + wz*ca]))
+              clump_side = np.array([-clump_dir[1], clump_dir[0]])
+              growth = normalized(clump_dir + clump_side*((r2-0.5)*0.36))
+          
+              clump_height = 0.91 + 0.18*rnd(pcg(clump_seed ^ 0xC2B2AE35))
+              height = (0.86 + 0.30*r3) * clump_height * height_scale
+              width = (0.115 + 0.050*r4) * (0.90 + 0.20*rnd(pcg(clump_seed ^ 0x27D4EB2F)))
+              lean = 0.20 + 0.30*r1
+              side_curve = (r5-0.5)*0.96
+              phase = math.tau*r0
+              broad = value_noise(root_xz[0]*0.040, root_xz[1]*0.040)
+              fine = value_noise(root_xz[0]*0.145+13.7, root_xz[1]*0.145+29.3)
+              wind_strength = max(0.25, min(1.20, 0.40 + 0.66*broad + 0.20*fine)) * 0.95
+              color_variation = (0.96 + 0.08*rnd(pcg(clump_seed ^ 0x165667B1))) * (0.985 + 0.03*r3)
+              clump_tint = 0.97 + 0.06*rnd(pcg(clump_seed ^ 0xD3A2646C))
+              return root_xz, growth, height, width, lean, side_curve, phase, wind_strength, color_variation, clump_tint
+          
+          
+          def blade_mesh_points(root_xz, ground_y, growth, height, width, lean, side_curve,
+                                phase, wind_strength, time, high_lod, camera, wind_dir):
+              side = np.array([-growth[1], growth[0]])
+              wind_side = np.array([-wind_dir[1], wind_dir[0]])
+              broad, detail, gust = wind_field(root_xz, time, wind_dir)
+              base_lean = growth*(lean*height) + side*(side_curve*height*0.42)
+              curve_offset = side*(side_curve*height)
+              p0 = np.array([root_xz[0], ground_y, root_xz[1]])
+              if high_lod:
+                  row_t = [0.0, 0.14, 0.28, 0.44, 0.60, 0.78, 0.92, 1.0]
+                  row_w = [0.48, 0.70, 0.86, 0.96, 1.00, 0.78, 0.42, 0.0]
+                  index_pattern = [0,1,2, 1,3,2, 2,3,4, 3,5,4, 4,5,6, 5,7,6,
+                                   6,7,8, 7,9,8, 8,9,10, 9,11,10, 10,11,12, 11,13,12, 12,13,14]
+              else:
+                  row_t = [0.0, 0.50, 0.86, 1.0]
+                  row_w = [0.50, 0.98, 0.46, 0.0]
+                  index_pattern = [0,1,2, 1,3,2, 2,3,4, 3,5,4, 4,5,6]
+          
+              vertices = []
+              blade_side3 = normalized(np.array([side[0], 0.0, side[1]]))
+              for t, width_factor in zip(row_t, row_w):
+                  # The same cached per-blade noise sample is reused along the Bezier
+                  # profile; a small phase wave changes with t to make the tips lead.
+                  # Keep one coherent Bezier bend per blade. Apply the small phase-offset
+                  # flutter to the evaluated curve, increasing smoothly toward the tip.
+                  wind_offset = (wind_dir*(broad*0.285 + detail*0.080) +
+                                 wind_side*(detail*0.045)) * wind_strength * gust * height
+                  bend = base_lean + wind_offset
+                  p1 = p0 + np.array([bend[0]*0.14 + curve_offset[0]*0.16, height*0.31,
+                                      bend[1]*0.14 + curve_offset[1]*0.16])
+                  p2 = p0 + np.array([bend[0]*0.66 + curve_offset[0]*0.72, height*0.76,
+                                      bend[1]*0.66 + curve_offset[1]*0.72])
+                  p3 = p0 + np.array([bend[0] + curve_offset[0], height, bend[1] + curve_offset[1]])
+                  center = bezier(p0, p1, p2, p3, t)
+                  flutter = math.sin(time*1.22 + phase + t*1.85)
+                  center[[0, 2]] += wind_side*(flutter*0.035*wind_strength*gust*height*smoothstep(0.04, 1.0, t))
+                  tangent = normalized(bezier_derivative(p0, p1, p2, p3, t))
+                  to_camera = normalized(camera-center)
+                  edge_on = 1.0-abs(float(np.dot(blade_side3, to_camera)))
+                  apparent = 1.0 + 0.22*smoothstep(0.40, 0.95, edge_on)
+                  half = blade_side3*(width_factor*width*apparent*0.5)
+                  vertices.extend([center-half, center+half])
+              tip = vertices[-2] + (vertices[-1]-vertices[-2])*0.5
+              vertices.append(tip)
+              faces = [tuple(index_pattern[i:i+3]) for i in range(0, len(index_pattern), 3)]
+              return np.asarray(vertices), faces, row_t
+          
+          
+          def add_blade_mesh(points, polys, point_colors, verts, faces, row_t,
+                             color_variation: float, clump_tint: float):
+              base = points.GetNumberOfPoints()
+              used_count = max(max(face) for face in faces) + 1
+              used_verts = verts[:used_count]
+              side_axis = normalized(used_verts[1] - used_verts[0])
+              light_dir = normalized(np.array([0.35, 0.62, 0.70]))
+              pair_count = (used_count - 1) // 2
+              centers = [(used_verts[2*r] + used_verts[2*r+1]) * 0.5 for r in range(pair_count)]
+              tip = used_verts[-1]
+          
+              for i, vertex in enumerate(used_verts):
+                  points.InsertNextPoint(float(vertex[0]), float(vertex[1]), float(vertex[2]))
+                  if i == used_count - 1:
+                      t = 1.0
+                      side_sign = 0.0
+                      tangent = normalized(tip - centers[-1])
+                  else:
+                      row = i // 2
+                      t = row_t[row]
+                      side_sign = -1.0 if i % 2 == 0 else 1.0
+                      prev_center = centers[max(0, row-1)]
+                      next_center = centers[min(pair_count-1, row+1)]
+                      if row == pair_count-1:
+                          tangent = normalized(tip - centers[row])
+                      elif row == 0:
+                          tangent = normalized(centers[1] - centers[0])
+                      else:
+                          tangent = normalized(next_center - prev_center)
+                  # Match the renderer's curved/rounded normal adjustment. This fakes a
+                  # softly folded leaf cross-section without adding geometry or vertices.
+                  flat_normal = normalized(np.cross(side_axis, tangent))
+                  rounded_normal = normalized(flat_normal + side_axis*(side_sign*0.42))
+                  lighting = 0.86 + 0.14*abs(float(np.dot(rounded_normal, light_dir)))
+                  root_ao = 0.76 + 0.24*smoothstep(0.0, 0.52, t)
+                  col = gradient(t) * np.array([0.96, 1.00, 0.92]) * color_variation * clump_tint * lighting * root_ao
+                  point_colors.InsertNextTuple3(*[int(round(255.0*float(np.clip(c,0.0,1.0)))) for c in col])
+              for face in faces:
+                  ids = vtk.vtkIdList()
+                  for index in face:
+                      ids.InsertNextId(base + int(index))
+                  polys.InsertNextCell(ids)
+          
+          
+          def add_triangle(points, polys, colors, tri, color):
+              ids = vtk.vtkIdList()
+              for vertex in tri:
+                  ids.InsertNextId(points.InsertNextPoint(float(vertex[0]), float(vertex[1]), float(vertex[2])))
+              polys.InsertNextCell(ids)
+              colors.InsertNextTuple3(*[int(round(255.0*float(np.clip(c,0.0,1.0)))) for c in color])
+          
+          
+          def terrain_height(x: float, z: float) -> float:
+              return 0.045*math.sin(x*0.34+0.2)+0.032*math.cos(z*0.27)+0.016*math.sin((x+z)*0.48)
+          
+          
           def add_ground(renderer, blocks):
               points=vtk.vtkPoints(); polys=vtk.vtkCellArray(); colors=vtk.vtkUnsignedCharArray(); colors.SetNumberOfComponents(3)
-              for y in range(-3, blocks+3):
-                  for x in range(-3, blocks+3):
-                      p00=(x,y,terrain_height(x,y)-0.055)
-                      p10=(x+1,y,terrain_height(x+1,y)-0.055)
-                      p11=(x+1,y+1,terrain_height(x+1,y+1)-0.055)
-                      p01=(x,y+1,terrain_height(x,y+1)-0.055)
-                      c=np.array([0.25,0.39,0.27])
+              for z in range(-2, blocks+2):
+                  for x in range(-2, blocks+2):
+                      p00=(x,terrain_height(x,z)-0.035,z); p10=(x+1,terrain_height(x+1,z)-0.035,z)
+                      p11=(x+1,terrain_height(x+1,z+1)-0.035,z+1); p01=(x,terrain_height(x,z+1)-0.035,z+1)
+                      c=np.array([0.18,0.27,0.13])
                       add_triangle(points,polys,colors,[p00,p10,p11],c)
-                      add_triangle(points,polys,colors,[p00,p11,p01],c*1.015)
+                      add_triangle(points,polys,colors,[p00,p11,p01],c*1.02)
               mesh=vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys); mesh.GetCellData().SetScalars(colors)
               mapper=vtk.vtkPolyDataMapper(); mapper.SetInputData(mesh); mapper.SetColorModeToDirectScalars(); mapper.SetScalarModeToUseCellData()
-              actor=vtk.vtkActor(); actor.SetMapper(mapper); actor.GetProperty().SetAmbient(0.7); actor.GetProperty().SetDiffuse(0.3)
+              actor=vtk.vtkActor(); actor.SetMapper(mapper); actor.GetProperty().SetAmbient(0.65); actor.GetProperty().SetDiffuse(0.35)
               renderer.AddActor(actor)
           
           
-          def add_conifer(renderer, x, y, base, height, radius, tone):
-              trunk=vtk.vtkCylinderSource(); trunk.SetRadius(radius*.065); trunk.SetHeight(height*.75); trunk.SetResolution(7)
+          def add_tree(renderer, x, z, base, height, radius, tone):
+              trunk=vtk.vtkCylinderSource(); trunk.SetRadius(radius*0.07); trunk.SetHeight(height*0.72); trunk.SetResolution(7)
               tm=vtk.vtkPolyDataMapper(); tm.SetInputConnection(trunk.GetOutputPort())
-              ta=vtk.vtkActor(); ta.SetMapper(tm); ta.SetPosition(x,y,base+height*.36); ta.GetProperty().SetColor(.25,.20,.14); renderer.AddActor(ta)
-              for zf,hf,rf in ((.34,.49,1.0),(.57,.43,.76),(.78,.34,.53)):
-                  cone=vtk.vtkConeSource(); cone.SetDirection(0,0,1); cone.SetHeight(height*hf); cone.SetRadius(radius*rf); cone.SetResolution(12)
+              ta=vtk.vtkActor(); ta.SetMapper(tm); ta.SetPosition(x,base+height*0.35,z); ta.GetProperty().SetColor(0.25,0.20,0.14); renderer.AddActor(ta)
+              for yf,hf,rf in ((0.34,0.49,1.0),(0.57,0.43,0.76),(0.78,0.34,0.53)):
+                  cone=vtk.vtkConeSource(); cone.SetDirection(0,1,0); cone.SetHeight(height*hf); cone.SetRadius(radius*rf); cone.SetResolution(12)
                   cm=vtk.vtkPolyDataMapper(); cm.SetInputConnection(cone.GetOutputPort())
-                  ca=vtk.vtkActor(); ca.SetMapper(cm); ca.SetPosition(x,y,base+height*zf); ca.GetProperty().SetColor(*(np.array(tone)*(1-zf*.03)))
-                  ca.GetProperty().SetAmbient(.27); ca.GetProperty().SetDiffuse(.7); renderer.AddActor(ca)
+                  ca=vtk.vtkActor(); ca.SetMapper(cm); ca.SetPosition(x,base+height*yf,z); ca.GetProperty().SetColor(*(np.array(tone)*(1-yf*0.03)))
+                  ca.GetProperty().SetAmbient(0.27); ca.GetProperty().SetDiffuse(0.70); renderer.AddActor(ca)
           
           
-          def add_box(renderer, center, size, color):
-              cube=vtk.vtkCubeSource(); cube.SetXLength(size[0]); cube.SetYLength(size[1]); cube.SetZLength(size[2])
-              mapper=vtk.vtkPolyDataMapper(); mapper.SetInputConnection(cube.GetOutputPort())
-              actor=vtk.vtkActor(); actor.SetMapper(mapper); actor.SetPosition(*center); actor.GetProperty().SetColor(*color); renderer.AddActor(actor)
-          
-          
-          def add_player(renderer, x, y, base):
-              add_box(renderer,(x,y,base+.68),(.42,.32,.86),(.14,.58,.62))
-              add_box(renderer,(x,y-.015,base+1.38),(.46,.42,.48),(.64,.46,.31))
-              add_box(renderer,(x,y-.229,base+1.38),(.29,.012,.22),(.78,.61,.47))
-          
-          
-          def shader_block_seed(bx: int, by: int) -> int:
-              # The preview's terrain transform is identity, so this is the same
-              # transformed world-space block origin that the shader hashes.
-              cell_x, cell_y, cell_z = bx, 0, by
-              h = u32(cell_x*0x8DA6B343) ^ u32(cell_y*0xD8163841) ^ u32(cell_z*0xCB1AB31F)
-              return pcg(h ^ 0x9E3779B9)
-          
-          
-          def add_grass(blocks: int, clock: float):
-              points=vtk.vtkPoints(); polys=vtk.vtkCellArray(); colors=vtk.vtkUnsignedCharArray(); colors.SetName("BladeColor"); colors.SetNumberOfComponents(3)
-              headings=np.array([[1,0],[.7071068,.7071068],[0,1],[-.7071068,.7071068],[-1,0],[-.7071068,-.7071068],[0,-1],[.7071068,-.7071068]],dtype=float)
-              tri_indices=[(0,1,2),(1,3,2),(2,3,4),(3,5,4),(4,5,6),(5,7,6),(6,7,8)]
+          def add_grass(renderer, blocks_x: int, blocks_z: int, clock: float, blades_near: int = 46,
+                        camera=None, wind_dir=None):
+              if camera is None: camera=np.array([blocks_x*0.5,1.45,-3.0])
+              if wind_dir is None: wind_dir=normalized(np.array([0.82,0.57]))
+              points=vtk.vtkPoints(); polys=vtk.vtkCellArray(); point_colors=vtk.vtkUnsignedCharArray()
+              point_colors.SetName("BladeGradient"); point_colors.SetNumberOfComponents(3)
               total=0
-              for bx in range(-1,blocks+1):
-                  for by in range(-4,blocks+2):
-                      block_seed=shader_block_seed(bx,by)
-                      ground=terrain_height(bx+.5,by+.5)
-                      for blade_id in range(48):
-                          cluster=blade_id>>2; member=blade_id&3
-                          cluster_seed=pcg(block_seed ^ u32(cluster*0x9E3779B9+0x68BC21EB))
-                          blade_seed=pcg(cluster_seed ^ u32(member*2654435761+blade_id*2246822519))
-                          r0=rnd(blade_seed)
-                          r1=(r0*1.6180339+.173)%1.0
-                          r2=(r0*2.4142136+.317)%1.0
-                          r3=(r0*3.7320508+.419)%1.0
-                          r4=(r0*5.2360680+.071)%1.0
-                          r5=(r0*7.1231056+.293)%1.0
-                          c0=rnd(cluster_seed); c1=(c0*3.731+.219)%1.0
-                          cluster_spread=.035+.045*r5
-                          member_offsets=[(-.34,-.26),(.31,-.30),(-.28,.34),(.33,.28)]
-                          mo=np.array(member_offsets[member])
-                          inblock=np.clip(np.array([.06+.88*c0,.06+.88*c1])+mo*cluster_spread+(np.array([r0,r1])-.5)*.035,.025,.975)
-                          field_axis=np.array([.86,.51]); field_axis/=np.linalg.norm(field_axis)
-                          field_side=np.array([-field_axis[1],field_axis[0]])
-                          direction_rnd=rnd(pcg(cluster_seed ^ 0xB5297A4D))
-                          axis=field_axis+field_side*((direction_rnd-.5)*.58); axis/=max(float(np.linalg.norm(axis)),1e-7)
-                          cluster_side=np.array([-axis[1],axis[0]])
-                          growth=axis+cluster_side*((member-1.5)*.10+(r2-.5)*.18)
-                          growth/=max(float(np.linalg.norm(growth)),1e-7)
-                          side=np.array([-growth[1],growth[0]])
-                          x,y=bx+inblock[0],by+inblock[1]
-                          height=(.76+.42*r2)*(.96+.08*r3)*1.05
-                          width=.092+.042*r4
-                          lean=growth*((.16+.23*r1)*height)+side*((r3-.5)*.24*height)
-                          phase=clock*.34+r5*math.tau+x*.13+y*.17
-                          tipoff=lean+growth*(math.sin(phase)*.008*height)
-                          levels=[(0.0,.50),(.24,.84),(.50,1.00),(.78,.56),(1.0,0.0)]
-                          left=[]; right=[]
-                          for t,wf in levels:
-                              bend=t*t*(3-2*t)
-                              lateral=(r3-.5)*.72*height*(4*t*(1-t))
-                              twist=(r5-.5)*.22*t
-                              sideat=side+growth*twist; sideat/=max(float(np.linalg.norm(sideat)),1e-7)
-                              center=np.array([x,y])+tipoff*bend+side*lateral
-                              z=ground+height*(t-.055*t*t)
-                              half=sideat*(wf*width*.5)
-                              left.append((center[0]-half[0],center[1]-half[1],z))
-                              right.append((center[0]+half[0],center[1]+half[1],z))
-                          verts=[left[0],right[0],left[1],right[1],left[2],right[2],left[3],right[3],((left[4][0]+right[4][0])*.5,(left[4][1]+right[4][1])*.5,left[4][2])]
-                          vts=[0,.0,.24,.24,.50,.50,.78,.78,1.0]
-                          tone=.94+.10*r1
-                          tint=np.array([.48,.69,.53])*tone
-                          for tri in tri_indices:
-                              ts=sum(vts[i] for i in tri)/3.0
-                              col=gradient(ts)*tint
-                              add_triangle(points,polys,colors,[verts[i] for i in tri],col)
+              for bz in range(blocks_z):
+                  for bx in range(blocks_x):
+                      for blade_id in range(blades_near):
+                          root_xz,growth,h,w,lean,curve,phase,wind_strength,color_var,clump_tint = blade_attributes(
+                              bx,bz,blade_id,1.05,wind_dir)
+                          ground=terrain_height(root_xz[0],root_xz[1])
+                          verts,faces,row_t=blade_mesh_points(root_xz,ground,growth,h,w,lean,curve,phase,
+                                                              wind_strength,clock,True,camera,wind_dir)
+                          add_blade_mesh(points,polys,point_colors,verts,faces,row_t,color_var,clump_tint)
                           total+=1
-              mesh=vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys); mesh.GetCellData().SetScalars(colors)
-              normals=vtk.vtkPolyDataNormals(); normals.SetInputData(mesh); normals.ConsistencyOn(); normals.AutoOrientNormalsOn(); normals.SplittingOff(); normals.Update()
-              mapper=vtk.vtkPolyDataMapper(); mapper.SetInputConnection(normals.GetOutputPort()); mapper.SetScalarModeToUseCellData(); mapper.SetColorModeToDirectScalars()
-              actor=vtk.vtkActor(); actor.SetMapper(mapper); actor.GetProperty().SetAmbient(.66); actor.GetProperty().SetDiffuse(.40); actor.GetProperty().SetBackfaceCulling(False)
-              return actor,total
+              mesh=vtk.vtkPolyData(); mesh.SetPoints(points); mesh.SetPolys(polys); mesh.GetPointData().SetScalars(point_colors)
+              normals=vtk.vtkPolyDataNormals(); normals.SetInputData(mesh); normals.ConsistencyOn(); normals.AutoOrientNormalsOn()
+              normals.SplittingOff(); normals.ComputePointNormalsOn(); normals.ComputeCellNormalsOff(); normals.Update()
+              mapper=vtk.vtkPolyDataMapper(); mapper.SetInputConnection(normals.GetOutputPort())
+              mapper.SetScalarModeToUsePointData(); mapper.SetColorModeToDirectScalars(); mapper.ScalarVisibilityOn()
+              actor=vtk.vtkActor(); actor.SetMapper(mapper); actor.GetProperty().SetAmbient(.68); actor.GetProperty().SetDiffuse(.32)
+              actor.GetProperty().SetSpecular(.025); actor.GetProperty().SetSpecularPower(12); actor.GetProperty().SetBackfaceCulling(False)
+              renderer.AddActor(actor)
+              return total
           
           
-          def render(out: Path, blocks=16, width=1536, height=692, azimuth=0.0):
-              renderer=vtk.vtkRenderer(); renderer.SetBackground(.38,.59,.76); renderer.SetBackground2(.70,.82,.87); renderer.GradientBackgroundOn()
+          def render(out: Path, blocks=12, width=1440, height=820, clock=3.2, azimuth=0.0, top_down=False):
+              renderer=vtk.vtkRenderer(); renderer.SetBackground(0.39,0.62,0.78); renderer.SetBackground2(0.74,0.85,0.90); renderer.GradientBackgroundOn()
               add_ground(renderer,blocks)
-              grass,total=add_grass(blocks,2.3); renderer.AddActor(grass)
-              add_player(renderer,blocks*.5,4.2,terrain_height(blocks*.5,4.2))
-              tree_palette=[(.12,.29,.20),(.16,.34,.23),(.20,.37,.25),(.25,.39,.27)]
-              for i in range(18):
-                  x=(i+.3)*blocks/17.5-.2; y=blocks+1.7; h=4.2+(i%4)*.38; r=.85+(i%3)*.13
-                  add_conifer(renderer,x,y,terrain_height(x,y),h,r,tree_palette[i%len(tree_palette)])
-              key=vtk.vtkLight(); key.SetLightTypeToSceneLight(); key.SetPosition(-4,-2,9); key.SetFocalPoint(blocks*.5,blocks*.55,.2); key.SetIntensity(.72); renderer.AddLight(key)
-              fill=vtk.vtkLight(); fill.SetLightTypeToSceneLight(); fill.SetPosition(10,2,5); fill.SetFocalPoint(blocks*.5,blocks*.60,.1); fill.SetIntensity(.30); renderer.AddLight(fill)
-              cam=renderer.GetActiveCamera(); cam.SetPosition(blocks*.5,-4.5,1.62); cam.SetFocalPoint(blocks*.5,blocks*.72,-.55); cam.SetViewUp(0,0,1); cam.SetViewAngle(47)
+              target=np.array([blocks*0.5,0.34,blocks*0.56])
+              if top_down:
+                  camera=np.array([blocks*0.5,blocks*1.35,blocks*0.56])
+                  view_up=(0.0,0.0,-1.0)
+              else:
+                  camera=np.array([blocks*0.5,1.42,-3.2])
+                  view_up=(0.0,1.0,0.0)
+              total=add_grass(renderer,blocks,blocks,clock,46,camera)
+              palette=[(0.12,0.29,0.20),(0.16,0.34,0.23),(0.20,0.37,0.25),(0.25,0.39,0.27)]
+              for i in range(24):
+                  x=(i+0.25)*blocks/23.5; z=blocks+1.4; h=3.4+(i%4)*0.35; r=0.72+(i%3)*0.12
+                  add_tree(renderer,x,z,terrain_height(x,z),h,r,palette[i%len(palette)])
+              key=vtk.vtkLight(); key.SetLightTypeToSceneLight(); key.SetPosition(-4,7,5); key.SetFocalPoint(blocks*0.5,0.1,blocks*0.55); key.SetIntensity(.72); renderer.AddLight(key)
+              fill=vtk.vtkLight(); fill.SetLightTypeToSceneLight(); fill.SetPosition(10,4,3); fill.SetFocalPoint(blocks*0.5,0.5,blocks*.60); fill.SetIntensity(.30); renderer.AddLight(fill)
+              cam=renderer.GetActiveCamera(); cam.SetPosition(*camera); cam.SetFocalPoint(*target); cam.SetViewUp(*view_up); cam.SetViewAngle(52 if not top_down else 42)
               if azimuth: cam.Azimuth(float(azimuth))
-              cam.SetClippingRange(.05,220); renderer.ResetCameraClippingRange()
+              cam.SetClippingRange(.05,180); renderer.ResetCameraClippingRange()
               window=vtk.vtkRenderWindow(); window.SetOffScreenRendering(1); window.SetSize(width,height); window.SetMultiSamples(4); window.AddRenderer(renderer); window.Render()
               capture=vtk.vtkWindowToImageFilter(); capture.SetInput(window); capture.SetScale(1); capture.SetInputBufferTypeToRGB(); capture.ReadFrontBufferOff(); capture.Update()
               writer=vtk.vtkPNGWriter(); writer.SetFileName(str(out)); writer.SetInputConnection(capture.GetOutputPort()); writer.Write(); window.Finalize()
-              print(f"Rendered {blocks}x{blocks} blocks, {total:,} fixed 48-blade blocks; wrote {out}")
+              print(f"Rendered {blocks}x{blocks} blocks, {total:,} stable 46-blade grass blocks; time={clock:.2f}; {out}")
           
-          if __name__=='__main__':
-              p=argparse.ArgumentParser(); p.add_argument('--out',type=Path,default=Path('grassier-v1.8.0-preview.png'))
-              p.add_argument('--blocks',type=int,default=16); p.add_argument('--width',type=int,default=1536); p.add_argument('--height',type=int,default=692)
-              p.add_argument('--azimuth',type=float,default=0.0); a=p.parse_args(); render(a.out,a.blocks,a.width,a.height,a.azimuth)
+          
+          if __name__ == '__main__':
+              ap=argparse.ArgumentParser()
+              ap.add_argument('--out',type=Path,default=Path('grassier-v2.2-preview.png'))
+              ap.add_argument('--blocks',type=int,default=12)
+              ap.add_argument('--width',type=int,default=1440)
+              ap.add_argument('--height',type=int,default=820)
+              ap.add_argument('--time',type=float,default=3.2)
+              ap.add_argument('--azimuth',type=float,default=0.0)
+              ap.add_argument('--top-down',action='store_true')
+              args=ap.parse_args()
+              render(args.out,args.blocks,args.width,args.height,args.time,args.azimuth,args.top_down)
           GG_EMBEDDED_FILE_16
           cat > 'tests/host_stubs/pl/Mod.hpp' <<'GG_EMBEDDED_FILE_17'
           #pragma once
@@ -4502,7 +5827,7 @@ jobs:
           GG_EMBEDDED_FILE_19
 
           chmod +x tests/resolve_variants.sh tests/glitch_regression.sh
-          echo "Embedded Grassier Grass v1.8.0 source files: 21"
+          echo "Embedded Grassier Grass v2.2.1 source files: 21"
 
       - name: Install Android SDK command-line tools
         uses: android-actions/setup-android@v4
@@ -4565,15 +5890,31 @@ jobs:
           g++ -std=c++20 -O1 -Wall -Wextra -Isrc tests/BladeLodTest.cpp src/blade/BladeRenderer.cpp -o build/blade_lod_test
           build/blade_lod_test
           g++ -std=c++20 -O1 -Wall -Wextra -Isrc tests/BladeShaderDump.cpp src/blade/BladeRenderer.cpp -o build/blade_shader_dump
-          build/blade_shader_dump build/blade.vert build/blade.frag
-          glslangValidator -S vert build/blade.vert
-          glslangValidator -S frag build/blade.frag
-          grep -Fq 'vec3 worldCellOrigin = (u_model * vec4(mn.x, groundY, mn.z, 1.0)).xyz' build/blade.vert
-          grep -Fq 'const int kBladeCount = 48;' build/blade.vert
-          grep -Fq 'float lateralCurve =' build/blade.vert
-          grep -Fq 'smoothstep(0.0, 0.68, t)' build/blade.frag
+          build/blade_shader_dump build/blade_fallback.vert build/blade_fallback.frag build/blade_generate.comp build/blade_compute.vert build/blade_compute.frag build/blade_cull.comp build/blade_finalize.comp
+          # Validate both the GLES 3.0 fallback and the complete GLES 3.1 compute path.
+          glslangValidator -S vert build/blade_fallback.vert
+          glslangValidator -S frag build/blade_fallback.frag
+          glslangValidator -S comp build/blade_generate.comp
+          glslangValidator -S vert build/blade_compute.vert
+          glslangValidator -S frag build/blade_compute.frag
+          glslangValidator -S comp build/blade_cull.comp
+          glslangValidator -S comp build/blade_finalize.comp
+          grep -Fq '#version 300 es' build/blade_fallback.vert
+          grep -Fq '#version 300 es' build/blade_fallback.frag
+          grep -Fq '#version 310 es' build/blade_generate.comp
+          grep -Fq '#version 310 es' build/blade_compute.vert
+          grep -Fq '#version 310 es' build/blade_compute.frag
+          grep -Fq 'layout(std430, binding=1) writeonly buffer BladeOutput' build/blade_generate.comp
+          grep -Fq 'void main()' build/blade_generate.comp
+          grep -Fq 'cubicBezier' build/blade_compute.vert
+          grep -Fq 'center.xz+=windSide*(flutter*.035*b.shape.z*windData.z*h*smoothstep(.04,1.0,t));' build/blade_compute.vert
+          grep -Fq 'textureLod(s_WindNoise,uv,0.0)' build/blade_cull.comp
+          grep -Fq 'atomicAdd(visibleCount,1u)' build/blade_cull.comp
+          grep -Fq 'command[1]=visibleCount;' build/blade_finalize.comp
+          grep -Fq 'vec3 rootGreen = vec3(0.155, 0.285, 0.065);' build/blade_compute.frag
+          grep -Fq 'smoothstep(0.0, 0.68, t)' build/blade_compute.frag
           tests/glitch_regression.sh
-          echo "HOST SHADERS, LOD, PACKED CHUNK DRAWS, STATIC VAO, CACHE AND GL CAPABILITY TESTS PASSED" | tee build/host-tests-passed.txt
+          echo "HOST C++, LOD, FRUSTUM, FALLBACK GLSL 3.0, COMPUTE GLSL 3.1, BEZIER, WIND, AND CACHE TESTS PASSED" | tee build/host-tests-passed.txt
 
       - name: Build ARMv7 native mod and .levipack
         shell: bash
@@ -4618,7 +5959,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: grassier-grass-v1.8.0-packed-terrain-draws
+          name: grassier-grass-v2.2.1-gpu-cull-perlin-wind-grass
           path: |
             build/android/*.levipack
             build/patcher_test.log
@@ -4632,13 +5973,14 @@ jobs:
         if: ${{ inputs.release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: grassier-grass-v1.8.0-${{ github.run_number }}
-          name: Grassier Grass v1.8.0 - Ghost-Inspired Packed Terrain Draws
+          tag_name: grassier-grass-v2.2.1-${{ github.run_number }}
+          name: Grassier Grass v2.2.1 - GPU Cull Perlin Wind
           generate_release_notes: false
           body: |
-            Grassier Grass v1.8.0 packed terrain-draw revision for LeviLauncher ARMv7. It keeps the existing 48/40/28/16/8 chunk-distance blade policy and the curved near-field leaf mesh.
-            Instead of issuing a separate instanced draw for every disjoint grass run, it compacts accepted grass-top quads from each source terrain draw into one packed instance stream and one instanced indexed draw. The packed VAO attribute layout is configured once during renderer initialization.
-            The runtime log records actual GL vendor/renderer/version and whether GLES 3.1 compute, SSBO and indirect-draw prerequisites are present. This build does not enable a compute shader; it uses a GLES 3.0 vertex-shader expansion path until the active context is confirmed.
-            The workflow runs host C++ tests, RenderChunk shader-selection tests, generated GLSL validation and ARMv7 package checks. Runtime performance telemetry is written to performance-log.txt every 10 seconds.
-            Device FPS and the full Ghost of Tsushima compute/tile pipeline remain unverified; actual POCO C3 testing is required.
+            Grassier Grass v2.2.1 is an experimental ARMv7/LeviLauncher implementation inspired by published Ghost of Tsushima rendering techniques; it is not Sucker Punch source code or a 1:1 engine port.
+            - GLES 3.1+ path: cached world-seeded Bezier blade records, a per-blade frustum/distance cull-and-compact compute pass, a separate indirect-command finalizer and indexed indirect instanced rendering. A GLES 3.0 curved-blade fallback remains for contexts without compute/SSBO/indirect support.
+            - 15-vertex high-detail and 7-vertex distant cubic-Bezier leaf meshes, edge-on widening, per-blade height/width/lean/phase, world-stable jittered candidate lattice and Voronoi clumps. A 128x128 two-channel Perlin wind texture is sampled once per visible blade during compute culling; the vertex stage reuses that sample for coherent bending and tip flutter. A natural green gradient is combined with a compact packed RGB hue from the original terrain vertex tint, preserving biome color without increasing the 64-byte blade record or adding texture samples.
+            - 8-chunk distance policy: 0-16 blocks=46 blades/block; 16-32=30; 32-48=16; 48-72=8; beyond 72=0. Chunk AABB frustum culling runs before terrain-buffer inspection. This version does not implement depth-pyramid occlusion culling or player/horse grass interaction.
+            - Host tests compile the C++ renderer and mod entry, test LOD/frustum/cache/wind/compaction regressions, validate shader selection, and compile the GLES 3.0 fallback plus all five GLES 3.1 generation/cull/finalize/render shader stages with glslangValidator.
+            The 4096-quad processing slices are batch slices, not a complete persistent spatial-tile streaming scheduler. A successful workflow build proves package compilation and static shader validation only. Actual PowerVR GE8320 runtime compatibility, visual appearance and FPS must be measured on the POCO C3; no 40 FPS guarantee is made.
           files: ${{ env.PACKAGE_PATH }}
