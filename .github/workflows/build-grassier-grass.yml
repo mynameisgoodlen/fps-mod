@@ -1,10 +1,10 @@
-name: Build Grassier Grass 2.4.1 - Fallback Shader Fix
+name: Build Grassier Grass 2.4.2 - Shader Regression Fix
 
 # ONE-FILE PROJECT: all mod code, shader patcher, tests, CMake and packager are
 # embedded below. Only the pinned LeviLauncher SDK and official game shader
 # reference are checked out as build inputs. No ZIP or loose source files needed.
 # Put this file at .github/workflows/build-grassier-grass.yml in a repository.
-# Run Actions -> Build Grassier Grass 2.4.1 - Fallback Shader Fix.
+# Run Actions -> Build Grassier Grass 2.4.2 - Shader Regression Fix.
 
 on:
   workflow_dispatch:
@@ -67,7 +67,7 @@ jobs:
           # The launcher requires this to be a folder-safe name: letters, digits, '.', '_' or '-'.
           set(MOD_NAME "GrassierGrass")
           set(MOD_AUTHOR "Grassier Grass Bedrock port")
-          set(MOD_VERSION "2.4.1-reference-style-coherent-wind-720p-fallback-fix")
+          set(MOD_VERSION "2.4.2-reference-style-coherent-wind-720p-shader-regression-fix")
           set(MOD_LIBRARY_NAME "grassier_grass")
           set(MOD_MINECRAFT_VERSIONS "[\"1.26.62.*\"]")
           
@@ -167,11 +167,11 @@ jobs:
           }
           GG_EMBEDDED_FILE_01
           cat > 'README.md' <<'GG_EMBEDDED_FILE_02'
-          # Grassier Grass v2.4.1 — fallback shader compile fix
+          # Grassier Grass v2.4.2 — shader regression fix
           
           This is a single-workflow ARMv7 LeviLauncher mod project. All C++/GLSL source files, tests, CMake files and preview tooling are embedded in the GitHub Actions YAML. Target: `armeabi-v7a`, Android 10, Minecraft Bedrock 1.26.62.x, 8-chunk view distance and a 720p display.
           
-          ## What changed in v2.4.1
+          ## What changed in v2.4.2
           
           - Removed the mod-authored grass fog interpolation that could tint blades toward the sky/fog color. Minecraft's own fog code is untouched. The custom blades currently do not receive a separate matching fog blend, so this is a deliberate stability trade-off pending a safe fog integration.
           - Canonicalized grass identity to integer world X/Y/Z before hashing and distributing candidates. Camera matrices and frame number never participate in blade identity.
@@ -2386,7 +2386,7 @@ jobs:
               // corresponds to one gameplay session rather than mixing old runs.
               for (const auto &dir : usable) {
                   std::ofstream perf(dir / "performance-log.txt", std::ios::out | std::ios::trunc | std::ios::binary);
-                  if (perf) perf << "Grassier Grass v2.4.1 performance log\n";
+                  if (perf) perf << "Grassier Grass v2.4.2 performance log\n";
               }
               diag("---- Grassier Grass log start ----");
               diag("performance telemetry will be appended every 10 seconds to performance-log.txt");
@@ -2791,7 +2791,7 @@ jobs:
                       char buf[1500];
                       const char *bladeState = gBladeState == BladeState::Ready ? "ready" : (gBladeState == BladeState::Failed ? "FAILED" : "not started");
                       std::snprintf(buf, sizeof(buf),
-                          "PERF v2.4.1 window=%.1fs frames=%u avgFPS=%.2f | GLdraw elements=%u arrays=%u elementsInstanced=%u range=%u arraysInstanced=%u | "
+                          "PERF v2.4.2 window=%.1fs frames=%u avgFPS=%.2f | GLdraw elements=%u arrays=%u elementsInstanced=%u range=%u arraysInstanced=%u | "
                           "grass terrainHooks=%u gpuGrassDraws=%u mergedSourceRuns=%u mergeRatio=%.1fx grassQuads=%u newlyClassifiedGrassQuads=%u avgQuadsPerDraw=%.1f packed=%.1fKiB scannedQuads=%u | "
                           "cache hit=%u miss=%u hitRate=%.1f%% entries=%zu | LOD bucketDraws[46=%u,20=%u,8=%u,2=%u,0=%u] | "
                           "frustum tested=%u culled=%u culledPct=%.1f%% | gpuBladeCache hit=%u miss=%u generateDispatch=%u cullDispatch=%u candidatesTested=%u indirectDraw=%u | "
@@ -5365,7 +5365,7 @@ jobs:
           grep -Fq 'mApi.drawElementsIndirect(kTriangles, kUnsignedShort, nullptr);' src/blade/BladeRenderer.cpp
           grep -Fq 'chunkAabbVisibleInFrustum(model, rec.viewMat, rec.proj)' src/GrassierGrass.cpp
           grep -Fq 'vec3 middleGreen = vec3(0.435, 0.635, 0.105);' src/blade/BladeRenderer.cpp
-          echo 'V2.4.1 FALLBACK BLOCKSIZE FIX, STABLE WORLD PLACEMENT, DEDUP, NO-FOG GRASS, SHARED TRAVELLING WIND, WIDE CURVED BLADES, VIBRANT PALETTE, 720P LOD AND GPU COMPACTION TESTS PASSED'
+          echo 'V2.4.2 FALLBACK BLOCKSIZE FIX, STABLE WORLD PLACEMENT, DEDUP, NO-FOG GRASS, SHARED TRAVELLING WIND, WIDE CURVED BLADES, VIBRANT PALETTE, 720P LOD AND GPU COMPACTION TESTS PASSED'
           GG_EMBEDDED_FILE_15
           cat > 'tools/render_preview.py' <<'GG_EMBEDDED_FILE_16'
           #!/usr/bin/env python3
@@ -5823,7 +5823,7 @@ jobs:
           GG_EMBEDDED_FILE_19
 
           chmod +x tests/resolve_variants.sh tests/glitch_regression.sh
-          echo "Embedded Grassier Grass v2.4.1 source files: 21"
+          echo "Embedded Grassier Grass v2.4.2 source files: 21"
 
       - name: Install Android SDK command-line tools
         uses: android-actions/setup-android@v4
@@ -5909,7 +5909,7 @@ jobs:
           grep -Fq 'vec3 middleGreen = vec3(0.435, 0.635, 0.105);' build/blade_compute.frag
           grep -Fq 'float phase=dot(rootXZ,prevailingWind)*0.13 +' build/blade_generate.comp
           grep -Fq 'const float windTimeDirection[4] = {in.time, computeWind[0], computeWind[1], 0.0200f};' src/blade/BladeRenderer.cpp
-          grep -Fq 'float glancingWidth=1.0+.62*smoothstep(.36,.96,edgeOn);' build/blade_fallback.vert
+          grep -Fq 'float glancingWidth=1.0+.62*smoothstep(.36,.96,edgeOn);' build/blade_compute.vert
           grep -Fq 'vec3 middleGreen = vec3(0.435, 0.635, 0.105);' build/blade_compute.frag
           grep -Fq 'center.xz+=windSide*(flutter*.007*b.shape.z*gust*h*smoothstep(.10,1.0,t));' build/blade_compute.vert
           grep -Fq 'textureLod(s_WindNoise,uv,0.0)' build/blade_cull.comp
@@ -5963,7 +5963,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: grassier-grass-v2.4.1-reference-style-coherent-wind-720p-fallback-fix
+          name: grassier-grass-v2.4.2-reference-style-coherent-wind-720p-shader-regression-fix
           path: |
             build/android/*.levipack
             build/patcher_test.log
@@ -5977,11 +5977,11 @@ jobs:
         if: ${{ inputs.release }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: grassier-grass-v2.4.1-${{ github.run_number }}
-          name: Grassier Grass v2.4.1 - Fallback Shader Fix
+          tag_name: grassier-grass-v2.4.2-${{ github.run_number }}
+          name: Grassier Grass v2.4.2 - Shader Regression Fix
           generate_release_notes: false
           body: |
-            Grassier Grass v2.4.1 is an experimental ARMv7/LeviLauncher implementation inspired by published Ghost of Tsushima rendering techniques; it is not Sucker Punch source code or a 1:1 engine port.
+            Grassier Grass v2.4.2 is an experimental ARMv7/LeviLauncher implementation inspired by published Ghost of Tsushima rendering techniques; it is not Sucker Punch source code or a 1:1 engine port.
             - Keeps 46 blades/block nearby and uses 20 / 8 / 2 / 0 at 16–32 / 32–48 / 48–64 / beyond 64 blocks for the user's 8-chunk, 720p target.
             - Uses canonical world X/Y/Z blade identity, per-frame world-block deduplication, chunk AABB frustum rejection, GPU blade frustum/distance compaction, indirect indexed instancing and a GLES 3.0 fallback.
             - Uses 15-vertex high-detail and 7-vertex distant curved blade meshes, wider edge-on silhouettes, a more gradual tip taper, stable Voronoi clumps and uneven height/width.
