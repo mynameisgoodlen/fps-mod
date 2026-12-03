@@ -1,0 +1,835 @@
+name: Nocturne Sky ARMv7 Build 3
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/nocturne-sky-build-3.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout the matching LeviLauncher ARMv7 SDK
+        uses: actions/checkout@v4
+        with:
+          repository: mynameisgoodlen/LeviDroid-Modder
+          ref: dev
+          path: launcher-sdk
+          submodules: false
+
+      - name: Initialize the pinned 32-bit Preloader submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C launcher-sdk submodule update --init --depth 1 app/src/main/cpp/preloader
+          PRELOADER_ROOT="$GITHUB_WORKSPACE/launcher-sdk/app/src/main/cpp/preloader"
+          test -f "$PRELOADER_ROOT/include/pl/Mod.hpp"
+          test -f "$PRELOADER_ROOT/include/pl/ModMenu.hpp"
+          test -f "$PRELOADER_ROOT/include/pl/memory/Hook.hpp"
+          test -f "$PRELOADER_ROOT/include/pl/memory/Vtable.hpp"
+          echo "Using Preloader source: $(git -C "$PRELOADER_ROOT" rev-parse HEAD)"
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zip binutils
+
+      - name: Install Android NDK r28c
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Generate Nocturne Sky native source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nocturne-sky/src dist/package
+
+          cat > nocturne-sky/CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(nocturne_sky LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Nocturne Sky must be built with the Android NDK.")
+          endif()
+
+          if(NOT DEFINED PRELOADER_ROOT OR
+             NOT EXISTS "${PRELOADER_ROOT}/include/pl/Mod.hpp" OR
+             NOT EXISTS "${PRELOADER_ROOT}/include/pl/memory/Vtable.hpp")
+              message(FATAL_ERROR "PRELOADER_ROOT must point to the pinned ARMv7 Preloader SDK.")
+          endif()
+
+          add_subdirectory("${PRELOADER_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+
+          find_package(Threads REQUIRED)
+          find_library(LOG_LIB log REQUIRED)
+
+          add_library(nocturne_sky SHARED src/nocturne_sky.cpp)
+          target_include_directories(nocturne_sky PRIVATE "${PRELOADER_ROOT}/include")
+          target_compile_options(nocturne_sky PRIVATE
+              -O2
+              -Wall
+              -Wextra
+              -Wpedantic
+              -fvisibility=hidden
+              -fvisibility-inlines-hidden
+          )
+          target_link_options(nocturne_sky PRIVATE
+              -Wl,-z,max-page-size=16384
+          )
+          target_link_libraries(nocturne_sky PRIVATE
+              preloader
+              ${LOG_LIB}
+              Threads::Threads
+              ${CMAKE_DL_LIBS}
+          )
+          set_target_properties(nocturne_sky PROPERTIES
+              OUTPUT_NAME nocturne_sky
+              CXX_VISIBILITY_PRESET hidden
+              VISIBILITY_INLINES_HIDDEN YES
+          )
+          CMAKE_EOF
+
+          cat > nocturne-sky/src/nocturne_sky.cpp <<'CPP_EOF'
+          #include <android/log.h>
+
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <chrono>
+          #include <cmath>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <cstring>
+          #include <cstdio>
+          #include <dlfcn.h>
+          #include <elf.h>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <thread>
+          #include <vector>
+
+          #ifndef NT_GNU_BUILD_ID
+          #define NT_GNU_BUILD_ID 3
+          #endif
+
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+          #include <pl/memory/Vtable.hpp>
+
+          namespace {
+
+          constexpr char kLogTag[] = "NocturneSky";
+          constexpr char kModuleId[] = "nocturne_sky.settings";
+          constexpr std::size_t kPaletteCount = 9;
+
+          constexpr std::size_t kViewSkyColorOffset = 0x28;
+          constexpr std::size_t kViewSkyZenithColorOffset = 0x38;
+          constexpr std::size_t kViewSkyHorizonColorOffset = 0x48;
+          constexpr std::size_t kViewSunriseColorOffset = 0x58;
+          constexpr std::size_t kViewIsEndDimensionOffset = 0x68;
+          constexpr std::size_t kViewDrawSkyOffset = 0x84;
+          constexpr std::size_t kViewIsShadowPassOffset = 0x87;
+          constexpr std::size_t kSkyRenderObjectOffset = 0x6F0;
+          constexpr std::size_t kSkyStarBrightnessOffset = kSkyRenderObjectOffset + 0x120;
+
+          constexpr std::uintptr_t kRenderVtableSlot = 24;
+          constexpr std::string_view kLevelRendererCameraRtti = "19LevelRendererCamera";
+          constexpr std::string_view kMinecraftLibrary = "libminecraftpe.so";
+
+          struct Color4 {
+              float r;
+              float g;
+              float b;
+              float a;
+          };
+
+          struct Palette {
+              Color4 sky;
+              Color4 zenith;
+              Color4 horizon;
+              Color4 sunrise;
+          };
+
+          static_assert(sizeof(Color4) == 16);
+          static_assert(kViewSkyColorOffset == 40);
+          static_assert(kViewSkyZenithColorOffset == 56);
+          static_assert(kViewSkyHorizonColorOffset == 72);
+          static_assert(kSkyStarBrightnessOffset == 0x810);
+
+          constexpr std::array<Palette, kPaletteCount> kPalettes{{
+              // Midnight Indigo
+              {{0.025f, 0.043f, 0.130f, 1.0f}, {0.004f, 0.008f, 0.032f, 1.0f},
+               {0.073f, 0.112f, 0.235f, 1.0f}, {0.105f, 0.080f, 0.205f, 0.10f}},
+              // Violet Nebula
+              {{0.090f, 0.035f, 0.180f, 1.0f}, {0.016f, 0.005f, 0.045f, 1.0f},
+               {0.285f, 0.125f, 0.345f, 1.0f}, {0.255f, 0.075f, 0.260f, 0.12f}},
+              // Aurora Teal
+              {{0.018f, 0.095f, 0.135f, 1.0f}, {0.003f, 0.012f, 0.030f, 1.0f},
+               {0.055f, 0.245f, 0.255f, 1.0f}, {0.035f, 0.180f, 0.175f, 0.10f}},
+              // Royal Sapphire
+              {{0.020f, 0.055f, 0.180f, 1.0f}, {0.002f, 0.007f, 0.035f, 1.0f},
+               {0.095f, 0.235f, 0.430f, 1.0f}, {0.070f, 0.140f, 0.360f, 0.10f}},
+              // Rose Dusk
+              {{0.115f, 0.035f, 0.095f, 1.0f}, {0.020f, 0.004f, 0.030f, 1.0f},
+               {0.340f, 0.115f, 0.205f, 1.0f}, {0.300f, 0.075f, 0.155f, 0.12f}},
+              // Emerald Night
+              {{0.018f, 0.085f, 0.065f, 1.0f}, {0.002f, 0.014f, 0.010f, 1.0f},
+               {0.075f, 0.260f, 0.185f, 1.0f}, {0.050f, 0.205f, 0.135f, 0.10f}},
+              // Cosmic Amethyst
+              {{0.065f, 0.045f, 0.205f, 1.0f}, {0.008f, 0.004f, 0.040f, 1.0f},
+               {0.255f, 0.205f, 0.470f, 1.0f}, {0.210f, 0.115f, 0.390f, 0.12f}},
+              // Arctic Moonlight
+              {{0.040f, 0.090f, 0.160f, 1.0f}, {0.004f, 0.012f, 0.028f, 1.0f},
+               {0.205f, 0.330f, 0.430f, 1.0f}, {0.120f, 0.205f, 0.315f, 0.09f}},
+              // Amber Horizon
+              {{0.105f, 0.045f, 0.030f, 1.0f}, {0.018f, 0.006f, 0.006f, 1.0f},
+               {0.385f, 0.205f, 0.105f, 1.0f}, {0.335f, 0.140f, 0.060f, 0.13f}},
+          }};
+
+          std::atomic<bool> gEnabled{true};
+          std::atomic<bool> gStarsEnabled{true};
+          std::atomic<bool> gAlwaysApply{false};
+          std::atomic<int> gPaletteIndex{0};
+          std::atomic<int> gStarBoostPercent{190};
+          std::atomic<bool> gHookReady{false};
+          std::atomic<bool> gStopWorker{false};
+          std::atomic<bool> gWorkerActive{false};
+
+          std::mutex gWorkerMutex;
+          std::thread gInstallWorker;
+
+          pl::memory::HookHandle gRenderHook;
+          pl::memory::FuncPtr gOriginalRender{};
+
+          using LevelRendererCameraRenderFn =
+              void (*)(void* self, void* baseActorRenderContext,
+                       const void* viewRenderObject, void* clientInstance);
+
+          void logInfo(const char* message) {
+              __android_log_print(ANDROID_LOG_INFO, kLogTag, "%s", message);
+          }
+
+          void logError(const char* message) {
+              __android_log_print(ANDROID_LOG_ERROR, kLogTag, "%s", message);
+          }
+
+          void writeColor(std::uint8_t* object, std::size_t offset, const Color4& color) {
+              std::memcpy(object + offset, &color, sizeof(color));
+          }
+
+          float readFloat(const std::uint8_t* object, std::size_t offset) {
+              float value = 0.0f;
+              std::memcpy(&value, object + offset, sizeof(value));
+              return value;
+          }
+
+          void writeFloat(std::uint8_t* object, std::size_t offset, float value) {
+              std::memcpy(object + offset, &value, sizeof(value));
+          }
+
+          struct CachedColor {
+              Color4 baseline{};
+              Color4 lastApplied{};
+              bool initialized{};
+              bool hasLastApplied{};
+          };
+
+          struct CachedFloat {
+              float baseline{};
+              float lastApplied{};
+              bool initialized{};
+              bool hasLastApplied{};
+          };
+
+          struct ViewMutationCache {
+              const void* owner{};
+              CachedColor sky;
+              CachedColor zenith;
+              CachedColor horizon;
+              CachedColor sunrise;
+              CachedFloat starBrightness;
+          };
+
+          thread_local ViewMutationCache gViewCache{};
+
+          Color4 readColor(const std::uint8_t* object, std::size_t offset) {
+              Color4 value{};
+              std::memcpy(&value, object + offset, sizeof(value));
+              return value;
+          }
+
+          bool sameColor(const Color4& left, const Color4& right) {
+              constexpr float epsilon = 0.00001f;
+              return std::isfinite(left.r) && std::isfinite(left.g) &&
+                     std::isfinite(left.b) && std::isfinite(left.a) &&
+                     std::isfinite(right.r) && std::isfinite(right.g) &&
+                     std::isfinite(right.b) && std::isfinite(right.a) &&
+                     std::fabs(left.r - right.r) < epsilon &&
+                     std::fabs(left.g - right.g) < epsilon &&
+                     std::fabs(left.b - right.b) < epsilon &&
+                     std::fabs(left.a - right.a) < epsilon;
+          }
+
+          Color4 getBaselineColor(const std::uint8_t* object, std::size_t offset,
+                                  CachedColor& cache) {
+              const Color4 current = readColor(object, offset);
+              if (!cache.initialized || !cache.hasLastApplied ||
+                  !sameColor(current, cache.lastApplied)) {
+                  cache.baseline = current;
+                  cache.initialized = true;
+              }
+              return cache.baseline;
+          }
+
+          void applyColor(std::uint8_t* object, std::size_t offset,
+                          const Color4& value, CachedColor& cache) {
+              writeColor(object, offset, value);
+              cache.lastApplied = value;
+              cache.hasLastApplied = true;
+          }
+
+          float getBaselineFloat(const std::uint8_t* object, std::size_t offset,
+                                 CachedFloat& cache) {
+              const float current = readFloat(object, offset);
+              constexpr float epsilon = 0.00001f;
+              const bool sameAsLast = std::isfinite(current) &&
+                                      std::isfinite(cache.lastApplied) &&
+                                      std::fabs(current - cache.lastApplied) < epsilon;
+              if (!cache.initialized || !cache.hasLastApplied || !sameAsLast) {
+                  cache.baseline = current;
+                  cache.initialized = true;
+              }
+              return cache.baseline;
+          }
+
+          void applyFloat(std::uint8_t* object, std::size_t offset,
+                          float value, CachedFloat& cache) {
+              writeFloat(object, offset, value);
+              cache.lastApplied = value;
+              cache.hasLastApplied = true;
+          }
+
+          void applySkyPalette(const void* rawViewRenderObject) {
+              if (!rawViewRenderObject) {
+                  return;
+              }
+
+              if (gViewCache.owner != rawViewRenderObject) {
+                  gViewCache = {};
+                  gViewCache.owner = rawViewRenderObject;
+              }
+
+              auto* view = const_cast<std::uint8_t*>(
+                  static_cast<const std::uint8_t*>(rawViewRenderObject));
+
+              const Color4 baselineSky = getBaselineColor(
+                  view, kViewSkyColorOffset, gViewCache.sky);
+              const Color4 baselineZenith = getBaselineColor(
+                  view, kViewSkyZenithColorOffset, gViewCache.zenith);
+              const Color4 baselineHorizon = getBaselineColor(
+                  view, kViewSkyHorizonColorOffset, gViewCache.horizon);
+              const Color4 baselineSunrise = getBaselineColor(
+                  view, kViewSunriseColorOffset, gViewCache.sunrise);
+              const float baselineStarBrightness = getBaselineFloat(
+                  view, kSkyStarBrightnessOffset, gViewCache.starBrightness);
+
+              const bool isEndDimension = view[kViewIsEndDimensionOffset] != 0;
+              const bool drawSky = view[kViewDrawSkyOffset] != 0;
+              const bool isShadowPass = view[kViewIsShadowPassOffset] != 0;
+              const bool naturalNight = std::isfinite(baselineStarBrightness) &&
+                                        baselineStarBrightness > 0.015f;
+              const bool renderPassAllowed = drawSky && !isEndDimension && !isShadowPass;
+              const bool applyPalette = gEnabled.load(std::memory_order_relaxed) &&
+                                        renderPassAllowed &&
+                                        (naturalNight || gAlwaysApply.load(std::memory_order_relaxed));
+
+              if (applyPalette) {
+                  int index = gPaletteIndex.load(std::memory_order_relaxed);
+                  index = std::clamp(index, 0, static_cast<int>(kPaletteCount - 1));
+                  const Palette& palette = kPalettes[static_cast<std::size_t>(index)];
+                  applyColor(view, kViewSkyColorOffset, palette.sky, gViewCache.sky);
+                  applyColor(view, kViewSkyZenithColorOffset, palette.zenith, gViewCache.zenith);
+                  applyColor(view, kViewSkyHorizonColorOffset, palette.horizon, gViewCache.horizon);
+                  applyColor(view, kViewSunriseColorOffset, palette.sunrise, gViewCache.sunrise);
+              } else {
+                  applyColor(view, kViewSkyColorOffset, baselineSky, gViewCache.sky);
+                  applyColor(view, kViewSkyZenithColorOffset, baselineZenith, gViewCache.zenith);
+                  applyColor(view, kViewSkyHorizonColorOffset, baselineHorizon, gViewCache.horizon);
+                  applyColor(view, kViewSunriseColorOffset, baselineSunrise, gViewCache.sunrise);
+              }
+
+              const bool boostStars = gEnabled.load(std::memory_order_relaxed) &&
+                                      renderPassAllowed && naturalNight &&
+                                      gStarsEnabled.load(std::memory_order_relaxed);
+              if (boostStars) {
+                  const int boostPercent = std::clamp(
+                      gStarBoostPercent.load(std::memory_order_relaxed), 100, 300);
+                  const float boost = static_cast<float>(boostPercent) / 100.0f;
+                  const float boosted = std::clamp(baselineStarBrightness * boost, 0.0f, 2.5f);
+                  applyFloat(view, kSkyStarBrightnessOffset, boosted, gViewCache.starBrightness);
+              } else {
+                  applyFloat(view, kSkyStarBrightnessOffset, baselineStarBrightness,
+                             gViewCache.starBrightness);
+              }
+          }
+          void hookedLevelRendererCameraRender(
+              void* self,
+              void* baseActorRenderContext,
+              const void* viewRenderObject,
+              void* clientInstance) {
+              applySkyPalette(viewRenderObject);
+
+              auto original = reinterpret_cast<LevelRendererCameraRenderFn>(gOriginalRender);
+              if (original) {
+                  original(self, baseActorRenderContext, viewRenderObject, clientInstance);
+              }
+          }
+
+          constexpr std::array<std::uint8_t, 20> kExpectedBuildId{{
+              0x03, 0x22, 0x26, 0x34, 0xF9, 0xE4, 0xC1, 0xC0, 0x61, 0x14,
+              0x67, 0x70, 0xBA, 0xA6, 0x87, 0x29, 0x88, 0xE0, 0xA0, 0xFC
+          }};
+
+          std::size_t alignNoteSize(std::size_t size) {
+              return (size + 3u) & ~std::size_t{3u};
+          }
+
+          bool hasExpectedBuildId(const char* path) {
+              if (!path || !*path) {
+                  return false;
+              }
+
+              std::FILE* file = std::fopen(path, "rb");
+              if (!file) {
+                  return false;
+              }
+
+              Elf32_Ehdr header{};
+              const bool headerRead = std::fread(&header, 1, sizeof(header), file) == sizeof(header);
+              if (!headerRead ||
+                  std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
+                  header.e_ident[EI_CLASS] != ELFCLASS32 ||
+                  header.e_ident[EI_DATA] != ELFDATA2LSB ||
+                  header.e_phentsize != sizeof(Elf32_Phdr)) {
+                  std::fclose(file);
+                  return false;
+              }
+
+              bool matched = false;
+              for (std::uint16_t i = 0; i < header.e_phnum && !matched; ++i) {
+                  const long programHeaderOffset = static_cast<long>(
+                      header.e_phoff + static_cast<Elf32_Off>(i) * header.e_phentsize);
+                  if (std::fseek(file, programHeaderOffset, SEEK_SET) != 0) {
+                      break;
+                  }
+
+                  Elf32_Phdr programHeader{};
+                  if (std::fread(&programHeader, 1, sizeof(programHeader), file) != sizeof(programHeader)) {
+                      break;
+                  }
+                  if (programHeader.p_type != PT_NOTE || programHeader.p_filesz == 0 ||
+                      programHeader.p_filesz > 1024u * 1024u) {
+                      continue;
+                  }
+
+                  std::vector<std::uint8_t> notes(programHeader.p_filesz);
+                  if (std::fseek(file, static_cast<long>(programHeader.p_offset), SEEK_SET) != 0 ||
+                      std::fread(notes.data(), 1, notes.size(), file) != notes.size()) {
+                      continue;
+                  }
+
+                  std::size_t offset = 0;
+                  while (offset + sizeof(Elf32_Nhdr) <= notes.size()) {
+                      Elf32_Nhdr note{};
+                      std::memcpy(&note, notes.data() + offset, sizeof(note));
+                      offset += sizeof(note);
+
+                      const std::size_t nameSize = alignNoteSize(note.n_namesz);
+                      const std::size_t descSize = alignNoteSize(note.n_descsz);
+                      if (offset + nameSize + descSize > notes.size()) {
+                          break;
+                      }
+
+                      const std::uint8_t* name = notes.data() + offset;
+                      const std::uint8_t* description = notes.data() + offset + nameSize;
+                      if (note.n_type == NT_GNU_BUILD_ID &&
+                          note.n_namesz == 4 &&
+                          std::memcmp(name, "GNU", 4) == 0 &&
+                          note.n_descsz == kExpectedBuildId.size() &&
+                          std::memcmp(description, kExpectedBuildId.data(), kExpectedBuildId.size()) == 0) {
+                          matched = true;
+                          break;
+                      }
+
+                      offset += nameSize + descSize;
+                  }
+              }
+
+              std::fclose(file);
+              return matched;
+          }
+
+          bool isUploadedMinecraftBuild(std::uintptr_t target) {
+              Dl_info info{};
+              const auto codeAddress = reinterpret_cast<void*>(target & ~std::uintptr_t{1});
+              if (!dladdr(codeAddress, &info) || !info.dli_fname) {
+                  return false;
+              }
+
+              const std::string_view path(info.dli_fname);
+              if (path.find("libminecraftpe.so") == std::string_view::npos) {
+                  return false;
+              }
+              return hasExpectedBuildId(info.dli_fname);
+          }
+
+          enum class HookAttempt {
+              Retry,
+              Installed,
+              Rejected,
+          };
+
+          HookAttempt tryInstallRenderHook() {
+              const std::uintptr_t target = pl::memory::resolveVtableFunction(
+                  kLevelRendererCameraRtti, kRenderVtableSlot, kMinecraftLibrary);
+              if (!target) {
+                  return HookAttempt::Retry;
+              }
+
+              if (!isUploadedMinecraftBuild(target)) {
+                  logError("Loaded libminecraftpe.so Build ID did not match the uploaded 1.26.62.01_RC0 binary; refusing to hook.");
+                  return HookAttempt::Rejected;
+              }
+
+              const auto* code = reinterpret_cast<const std::uint8_t*>(target & ~std::uintptr_t{1});
+              constexpr std::array<std::uint8_t, 16> expectedPrologue{{
+                  0xF0, 0xB5, 0x03, 0xAF, 0x2D, 0xE9, 0x00, 0x0F,
+                  0x81, 0xB0, 0x2D, 0xED, 0x0C, 0x8B, 0xAD, 0xF5
+              }};
+
+              if ((target & 1u) == 0u ||
+                  std::memcmp(code, expectedPrologue.data(), expectedPrologue.size()) != 0) {
+                  logError("LevelRendererCamera vtable slot 24 did not match the uploaded 1.26.62.01_RC0 render function; refusing to hook.");
+                  return HookAttempt::Rejected;
+              }
+
+              pl::memory::HookHandle candidate(
+                  reinterpret_cast<pl::memory::FuncPtr>(target),
+                  reinterpret_cast<pl::memory::FuncPtr>(&hookedLevelRendererCameraRender),
+                  &gOriginalRender);
+
+              if (!candidate.installed() || !gOriginalRender) {
+                  logError("Preloader could not install the LevelRendererCamera render hook.");
+                  return HookAttempt::Retry;
+              }
+
+              gRenderHook = std::move(candidate);
+              gHookReady.store(true, std::memory_order_release);
+              logInfo("Installed verified ARMv7 LevelRendererCamera::render hook (vtable slot 24); sky colors and native star brightness are active.");
+              return HookAttempt::Installed;
+          }
+
+          void installWorker() {
+              int attempts = 0;
+              while (!gStopWorker.load(std::memory_order_relaxed) && attempts < 240) {
+                  const HookAttempt result = tryInstallRenderHook();
+                  if (result == HookAttempt::Installed || result == HookAttempt::Rejected) {
+                      break;
+                  }
+                  ++attempts;
+                  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+              }
+
+              if (!gHookReady.load(std::memory_order_acquire) &&
+                  !gStopWorker.load(std::memory_order_relaxed)) {
+                  logError("Minecraft sky render hook was not found within 60 seconds. The mod stays safely inactive.");
+              }
+              gWorkerActive.store(false, std::memory_order_release);
+          }
+
+          void startInstallWorker() {
+              if (gHookReady.load(std::memory_order_acquire)) {
+                  return;
+              }
+
+              std::lock_guard<std::mutex> lock(gWorkerMutex);
+              if (gWorkerActive.load(std::memory_order_acquire)) {
+                  return;
+              }
+              if (gInstallWorker.joinable()) {
+                  gInstallWorker.join();
+              }
+
+              gStopWorker.store(false, std::memory_order_relaxed);
+              gWorkerActive.store(true, std::memory_order_release);
+              gInstallWorker = std::thread(installWorker);
+          }
+
+          void stopInstallWorker() {
+              gStopWorker.store(true, std::memory_order_relaxed);
+              std::lock_guard<std::mutex> lock(gWorkerMutex);
+              if (gInstallWorker.joinable()) {
+                  gInstallWorker.join();
+              }
+              gWorkerActive.store(false, std::memory_order_release);
+          }
+
+          bool parseBool(std::string_view value) {
+              return value == "1" || value == "true" || value == "on" || value == "yes";
+          }
+
+          int parsePalette(std::string_view value) {
+              static constexpr std::array<std::string_view, kPaletteCount> names{{
+                  "Midnight Indigo", "Violet Nebula", "Aurora Teal", "Royal Sapphire",
+                  "Rose Dusk", "Emerald Night", "Cosmic Amethyst", "Arctic Moonlight",
+                  "Amber Horizon"
+              }};
+              for (std::size_t i = 0; i < names.size(); ++i) {
+                  if (value == names[i]) {
+                      return static_cast<int>(i);
+                  }
+              }
+
+              char* end = nullptr;
+              const std::string text(value);
+              const long parsed = std::strtol(text.c_str(), &end, 10);
+              if (end == text.c_str()) {
+                  return 0;
+              }
+              return static_cast<int>(std::clamp(parsed, 0L, 8L));
+          }
+
+          void onModuleToggle(std::string_view moduleId, bool enabled) {
+              if (moduleId == kModuleId) {
+                  gEnabled.store(enabled, std::memory_order_relaxed);
+                  if (enabled) {
+                      startInstallWorker();
+                  }
+              }
+          }
+
+          void onConfigChanged(std::string_view moduleId, std::string_view key,
+                               std::string_view value) {
+              if (moduleId != kModuleId) {
+                  return;
+              }
+
+              if (key == "palette") {
+                  gPaletteIndex.store(parsePalette(value), std::memory_order_relaxed);
+              } else if (key == "stars") {
+                  gStarsEnabled.store(parseBool(value), std::memory_order_relaxed);
+              } else if (key == "always_apply") {
+                  gAlwaysApply.store(parseBool(value), std::memory_order_relaxed);
+              } else if (key == "star_boost") {
+                  const std::string text(value);
+                  char* end = nullptr;
+                  const float parsed = std::strtof(text.c_str(), &end);
+                  if (end != text.c_str() && std::isfinite(parsed)) {
+                      const int percent = static_cast<int>(std::lround(parsed * 100.0f));
+                      gStarBoostPercent.store(std::clamp(percent, 100, 250),
+                                              std::memory_order_relaxed);
+                  }
+              }
+          }
+
+          class NocturneSkyMod {
+          public:
+              bool load(pl::mod::ModContext& context) {
+                  context.logger().info("Loading Nocturne Sky for MCBE 1.26.62.01_RC0 ARMv7.");
+
+                  const bool registered =
+                      pl::modmenu::ModuleBuilder(kModuleId, "Nocturne Sky")
+                          .description("Nine night-sky gradients, plus enhanced native stars. Target: Minecraft 1.26.62.01_RC0 ARMv7.")
+                          .defaultEnabled(true)
+                          .config("palette", "Night Palette",
+                                  pl::modmenu::ConfigType::Radio, "0",
+                                  "Midnight Indigo,Violet Nebula,Aurora Teal,Royal Sapphire,Rose Dusk,Emerald Night,Cosmic Amethyst,Arctic Moonlight,Amber Horizon")
+                          .config("stars", "Enhanced Stars",
+                                  pl::modmenu::ConfigType::Toggle, "true")
+                          .config("star_boost", "Star Brightness",
+                                  pl::modmenu::ConfigType::SliderFloat, "1.9", "1.0", "2.5")
+                          .config("always_apply", "Apply During Day",
+                                  pl::modmenu::ConfigType::Toggle, "false")
+                          .onToggle(onModuleToggle)
+                          .onConfigChanged(onConfigChanged)
+                          .registerModule();
+
+                  if (!registered) {
+                      context.logger().error("Failed to register Nocturne Sky settings.");
+                      return false;
+                  }
+
+                  startInstallWorker();
+                  return true;
+              }
+
+              bool enable(pl::mod::ModContext& context) {
+                  (void)context;
+                  gEnabled.store(true, std::memory_order_relaxed);
+                  startInstallWorker();
+                  return true;
+              }
+
+              bool disable(pl::mod::ModContext& context) {
+                  (void)context;
+                  gEnabled.store(false, std::memory_order_relaxed);
+                  return true;
+              }
+
+              bool unload(pl::mod::ModContext& context) {
+                  (void)context;
+                  gEnabled.store(false, std::memory_order_relaxed);
+                  stopInstallWorker();
+                  gRenderHook.reset();
+                  gOriginalRender = nullptr;
+                  gHookReady.store(false, std::memory_order_release);
+                  pl::modmenu::unregisterModule(kModuleId);
+                  return true;
+              }
+          };
+
+          NocturneSkyMod gMod;
+
+          } // namespace
+
+          PL_REGISTER_MOD(NocturneSkyMod, gMod)
+          CPP_EOF
+
+          cat > dist/package/manifest.json <<'JSON_EOF'
+          {
+            "type": "preload-native",
+            "name": "NocturneSky",
+            "author": "Nocturne Sky",
+            "version": "3.0.0",
+            "entry": "libnocturne_sky.so",
+            "minecraft_versions": ["1.26.62.*"],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          JSON_EOF
+
+
+
+      - name: Configure ARMv7 Android build
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          if [ -z "$NDK_ROOT" ]; then
+            echo "::error::ANDROID_NDK_HOME and ANDROID_NDK_ROOT are unset."
+            exit 1
+          fi
+          PRELOADER_ROOT="$GITHUB_WORKSPACE/launcher-sdk/app/src/main/cpp/preloader"
+          cmake -S nocturne-sky -B build-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DPRELOADER_ROOT="$PRELOADER_ROOT" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build native mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build-armv7 --parallel 2
+
+      - name: Verify ARM32 ELF, Preloader dependency and registration export
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="$(find build-armv7 -type f -name 'libnocturne_sky.so' -print -quit)"
+          if [ -z "$SO" ] || [ ! -s "$SO" ]; then
+            echo "::error::CMake completed without producing libnocturne_sky.so."
+            exit 1
+          fi
+          readelf -h "$SO" > dist/elf-header.txt
+          grep -q 'Class:.*ELF32' dist/elf-header.txt
+          grep -q 'Machine:.*ARM' dist/elf-header.txt
+          readelf -d "$SO" > dist/elf-dynamic.txt
+          grep -q 'libpreloader.so' dist/elf-dynamic.txt
+          readelf -Ws "$SO" > dist/elf-symbols.txt
+          grep -q 'PLGetModRegistration' dist/elf-symbols.txt
+          cp "$SO" dist/package/libnocturne_sky.so
+          cp "$SO" dist/libnocturne_sky.so
+          echo "Verified ARMv7 shared library: $SO"
+
+      - name: Package importable LeviLauncher mod
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd dist/package
+            zip -X -9 ../NocturneSky-ARMv7.levipack manifest.json libnocturne_sky.so
+          )
+          cat > dist/BUILD-INFO.txt <<'INFO_EOF'
+          Nocturne Sky ARMv7 Build 3
+          Target ABI: armeabi-v7a
+          Minimum Android API: 28
+          Minecraft binary inspected: 1.26.62.01_RC0
+          Minecraft ELF Build ID: 03222634f9e4c1c061146770baa6872988e0a0fc
+          Hook: LevelRendererCamera::render
+          RTTI: 19LevelRendererCamera
+          Primary vtable slot: 24
+          Verified Thumb entry bytes: f0 b5 03 af 2d e9 00 0f 81 b0 2d ed 0c 8b ad f5
+
+          Scene fields changed:
+          - ViewRenderData sky color
+          - ViewRenderData sky zenith color
+          - ViewRenderData sky horizon color
+          - ViewRenderData sunrise glow color
+          - SkyRenderObject star brightness
+
+          Settings:
+          - Nine selectable night palettes
+          - Enhanced native star brightness toggle
+          - Star brightness slider
+          - Apply During Day toggle
+
+          Safety:
+          - Refuses to hook if the loaded libminecraftpe.so Build ID differs from the uploaded binary.
+          - Refuses to hook if LevelRendererCamera vtable slot 24 does not match the verified render-function prologue.
+          - Does not use a fullscreen OpenGL overlay or generic glDrawElements hooks.
+
+          Starfield note:
+          - Build 3 enhances the game's existing 3D Bedrock star mesh. It does not yet replace its vertex geometry with a newly generated star mesh.
+
+          INFO_EOF
+
+          sha256sum dist/libnocturne_sky.so dist/NocturneSky-ARMv7.levipack \
+            | tee dist/SHA256SUMS.txt
+          unzip -l dist/NocturneSky-ARMv7.levipack
+
+      - name: Upload ARMv7 native library and LeviLauncher package
+        uses: actions/upload-artifact@v4
+        with:
+          name: NocturneSky-ARMv7-Build3
+          path: |
+            dist/libnocturne_sky.so
+            dist/NocturneSky-ARMv7.levipack
+            dist/BUILD-INFO.txt
+            dist/SHA256SUMS.txt
+            dist/elf-header.txt
+            dist/elf-dynamic.txt
+            dist/elf-symbols.txt
+          if-no-files-found: error
+          retention-days: 30
