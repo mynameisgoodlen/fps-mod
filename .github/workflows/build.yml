@@ -1,446 +1,1297 @@
-name: build-fpsboost
+# Java Shader Bridge for Minecraft Bedrock (armeabi-v7a / 32-bit), everything in this ONE file.
+# Put this file at .github/workflows/build.yml in a GitHub repo and run it (Actions tab -> Run workflow).
+#
+# ADDING JAVA SHADERS (optional, before you run it):
+#   * Make a folder named "shaderpacks" at the repo root, then drop in your Java shader packs:
+#       - the original .zip files (the workflow unzips them for you), or
+#       - already-extracted folders (each must contain a "shaders" folder).
+#   * Every pack is bundled into the output zip. The one that is enabled by default is the "default_pack"
+#     input you type when you run the workflow, otherwise the first pack found, otherwise the built-in "demo".
+#   * You can also add or switch packs later, directly on the phone (see the README text printed in the log
+#     of the "Package" step and in README.txt inside the output zip).
+name: Java Shader Bridge (armv7, single file)
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - '.github/workflows/build.yml'
-
-permissions:
-  contents: read
+  workflow_dispatch:
+    inputs:
+      default_pack:
+        description: "Pack to enable by default (zip or folder name, without .zip). Blank = first pack in shaderpacks/, else demo"
+        required: false
+        default: ""
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    env:
+      DEFAULT_PACK: ${{ github.event.inputs.default_pack }}
     steps:
-      - name: Write mod source
+      - uses: actions/checkout@v4
+      - name: Write project sources (part 1 of 3, core)
         run: |
-          mkdir -p mod out
-          base64 -d <<'FPSBOOST_B64' | gunzip > mod/fpsboost.c
-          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
-          taHej4fxdeLNDegFWcaaNjbP+T8JIGO8HgUBAA==
-          FPSBOOST_B64
+          mkdir -p _jsb/src _jsb/tests _jsb/package/shaderpacks/demo/shaders
+          cat > _jsb/src/log.h <<'JSB_EOF'
+          #pragma once
+          #include <string>
+          void jsb_log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+          void jsb_set_log_path(const std::string& path);
+          JSB_EOF
+          cat > _jsb/src/log.cpp <<'JSB_EOF'
+          #include "log.h"
+          #include <cstdarg>
+          #include <cstdio>
+          #include <mutex>
+          #ifdef __ANDROID__
+          #include <android/log.h>
+          #endif
 
-      - name: Verify the source arrived intact
-        run: |
-          wc -l mod/fpsboost.c
-          echo "01ab7340c663d72dae3ca01d73157bb35489d2e1d8c6afacc91a34fd0ebbf259  mod/fpsboost.c" | sha256sum -c - || { echo "Source was damaged when pasting build.yml - paste it again completely"; exit 1; }
+          static std::mutex g_mu;
+          static std::string g_path;
 
-      - name: Compile 5 variants (armeabi-v7a, API 21)
+          void jsb_set_log_path(const std::string& path) {
+              std::lock_guard<std::mutex> lk(g_mu);
+              g_path = path;
+              FILE* f = fopen(g_path.c_str(), "w");  // fresh log each launch
+              if (f) fclose(f);
+          }
+
+          void jsb_log(const char* fmt, ...) {
+              char buf[1024];
+              va_list ap;
+              va_start(ap, fmt);
+              vsnprintf(buf, sizeof(buf), fmt, ap);
+              va_end(ap);
+          #ifdef __ANDROID__
+              __android_log_print(ANDROID_LOG_INFO, "JavaShaderBridge", "%s", buf);
+          #else
+              fprintf(stderr, "[JSB] %s\n", buf);
+          #endif
+              std::lock_guard<std::mutex> lk(g_mu);
+              if (!g_path.empty()) {
+                  FILE* f = fopen(g_path.c_str(), "a");
+                  if (f) { fprintf(f, "%s\n", buf); fclose(f); }
+              }
+          }
+          JSB_EOF
+          cat > _jsb/src/glsl_translate.h <<'JSB_EOF'
+          #pragma once
+          #include <string>
+          #include <vector>
+
+          enum class ShaderStage { Vertex, Fragment };
+
+          struct TranslateResult {
+              std::string source;           // GLSL ES 3.00 source
+              std::vector<int> drawBuffers; // colortex indices written (fragment only)
+          };
+
+          // Reads /* DRAWBUFFERS:012 */ or /* RENDERTARGETS: 0,1,2 */ (defaults to {0}).
+          std::vector<int> parseDrawBuffers(const std::string& src);
+
+          // Rewrites an OptiFine/Iris-style desktop GLSL (120/130/330 compat) composite or
+          // final program into GLSL ES 3.00 for a fullscreen-quad pass.
+          TranslateResult translateToEs(const std::string& src, ShaderStage stage);
+          JSB_EOF
+          cat > _jsb/src/glsl_translate.cpp <<'JSB_EOF'
+          #include "glsl_translate.h"
+          #include <cctype>
+          #include <cstdlib>
+          #include <sstream>
+
+          static bool isIdentChar(char c) { return std::isalnum((unsigned char)c) || c == '_'; }
+
+          static void replaceIdent(std::string& s, const std::string& from, const std::string& to) {
+              size_t pos = 0;
+              while ((pos = s.find(from, pos)) != std::string::npos) {
+                  bool okL = pos == 0 || !isIdentChar(s[pos - 1]);
+                  size_t e = pos + from.size();
+                  bool okR = e >= s.size() || !isIdentChar(s[e]);
+                  if (okL && okR) { s.replace(pos, from.size(), to); pos += to.size(); }
+                  else pos = e;
+              }
+          }
+
+          // gl_FragData[2] -> jsbOut2, gl_TexCoord[0] -> jsb_TexCoord0 (constant indices only)
+          static void replaceIndexed(std::string& s, const std::string& from, const std::string& prefix) {
+              size_t pos = 0;
+              while ((pos = s.find(from, pos)) != std::string::npos) {
+                  size_t e = pos + from.size();
+                  if ((pos > 0 && isIdentChar(s[pos - 1])) || (e < s.size() && isIdentChar(s[e]))) { pos = e; continue; }
+                  size_t i = e;
+                  while (i < s.size() && std::isspace((unsigned char)s[i])) i++;
+                  if (i < s.size() && s[i] == '[') {
+                      size_t j = i + 1;
+                      while (j < s.size() && std::isspace((unsigned char)s[j])) j++;
+                      size_t d0 = j;
+                      while (j < s.size() && std::isdigit((unsigned char)s[j])) j++;
+                      size_t d1 = j;
+                      while (j < s.size() && std::isspace((unsigned char)s[j])) j++;
+                      if (d1 > d0 && j < s.size() && s[j] == ']') {
+                          std::string rep = prefix + s.substr(d0, d1 - d0);
+                          s.replace(pos, j + 1 - pos, rep);
+                          pos += rep.size();
+                          continue;
+                      }
+                  }
+                  pos = e;
+              }
+          }
+
+          std::vector<int> parseDrawBuffers(const std::string& src) {
+              std::vector<int> out;
+              size_t p = src.find("RENDERTARGETS:");
+              if (p != std::string::npos) {
+                  size_t e = src.find("*/", p);
+                  std::string body = src.substr(p + 14, e == std::string::npos ? std::string::npos : e - (p + 14));
+                  int cur = -1;
+                  for (char c : body) {
+                      if (std::isdigit((unsigned char)c)) cur = (cur < 0 ? 0 : cur * 10) + (c - '0');
+                      else if (cur >= 0) { out.push_back(cur); cur = -1; }
+                  }
+                  if (cur >= 0) out.push_back(cur);
+              } else if ((p = src.find("DRAWBUFFERS:")) != std::string::npos) {
+                  for (size_t i = p + 12; i < src.size() && std::isalnum((unsigned char)src[i]); i++)
+                      if (std::isdigit((unsigned char)src[i])) out.push_back(src[i] - '0');
+              }
+              if (out.empty()) out.push_back(0);
+              return out;
+          }
+
+          TranslateResult translateToEs(const std::string& src, ShaderStage stage) {
+              TranslateResult r;
+              const bool vert = stage == ShaderStage::Vertex;
+              if (!vert) r.drawBuffers = parseDrawBuffers(src);
+
+              // Drop #version / #extension (blank line keeps line numbers stable).
+              std::string body;
+              {
+                  std::istringstream in(src);
+                  std::string line;
+                  while (std::getline(in, line)) {
+                      size_t i = line.find_first_not_of(" \t");
+                      if (i != std::string::npos && line[i] == '#') {
+                          size_t j = line.find_first_not_of(" \t", i + 1);
+                          if (j != std::string::npos &&
+                              (line.compare(j, 7, "version") == 0 || line.compare(j, 9, "extension") == 0)) {
+                              body += "\n";
+                              continue;
+                          }
+                      }
+                      body += line;
+                      body += '\n';
+                  }
+              }
+
+              size_t p;
+              while ((p = body.find("ftransform()")) != std::string::npos)
+                  body.replace(p, 12, "(jsb_MVP * jsb_Vertex)");
+
+              replaceIdent(body, "varying", vert ? "out" : "in");
+              if (vert) replaceIdent(body, "attribute", "in");
+              replaceIdent(body, "texture2DLod", "textureLod");
+              replaceIdent(body, "texture2DProj", "textureProj");
+              replaceIdent(body, "texture2D", "texture");
+              replaceIdent(body, "texture3D", "texture");
+              replaceIdent(body, "gl_Vertex", "jsb_Vertex");
+              replaceIdent(body, "gl_MultiTexCoord0", "jsb_MultiTexCoord0");
+              for (int i = 1; i < 8; i++) replaceIdent(body, "gl_MultiTexCoord" + std::to_string(i), "vec4(0.0)");
+              replaceIdent(body, "gl_Color", "vec4(1.0)");
+              replaceIdent(body, "gl_Normal", "vec3(0.0, 0.0, 1.0)");
+              replaceIdent(body, "gl_ModelViewProjectionMatrix", "jsb_MVP");
+              replaceIdent(body, "gl_ProjectionMatrix", "jsb_MVP");
+              replaceIdent(body, "gl_ModelViewMatrix", "mat4(1.0)");
+              replaceIdent(body, "gl_NormalMatrix", "mat3(1.0)");
+              replaceIdent(body, "gl_TextureMatrix", "jsb_TextureMatrix");
+              replaceIdent(body, "gl_FragColor", "jsbOut0");
+              replaceIndexed(body, "gl_FragData", "jsbOut");
+              replaceIndexed(body, "gl_TexCoord", "jsb_TexCoord");
+
+              std::ostringstream pre;
+              pre << "#version 300 es\n"
+                     "precision highp float;\nprecision highp int;\n"
+                     "precision highp sampler2D;\nprecision highp sampler3D;\n"
+                     "#define MC_VERSION 12000\n#define MC_GL_VERSION 320\n#define MC_GLSL_VERSION 300\n"
+                     "#define JSB 1\n#define shadow2D(s, c) vec4(1.0)\n"
+                     "uniform mat4 jsb_MVP;\n";
+              if (body.find("jsb_TextureMatrix") != std::string::npos)
+                  pre << "const mat4 jsb_TextureMatrix[2] = mat4[2](mat4(1.0), mat4(1.0));\n";
+              if (vert) {
+                  if (body.find("jsb_Vertex") != std::string::npos) pre << "layout(location = 0) in vec4 jsb_Vertex;\n";
+                  if (body.find("jsb_MultiTexCoord0") != std::string::npos) pre << "layout(location = 1) in vec4 jsb_MultiTexCoord0;\n";
+                  for (int i = 0; i < 4; i++)
+                      if (body.find("jsb_TexCoord" + std::to_string(i)) != std::string::npos)
+                          pre << "out vec4 jsb_TexCoord" << i << ";\n";
+              } else {
+                  for (int i = 0; i < 8; i++)
+                      if (body.find("jsbOut" + std::to_string(i)) != std::string::npos)
+                          pre << "layout(location = " << i << ") out vec4 jsbOut" << i << ";\n";
+                  for (int i = 0; i < 4; i++)
+                      if (body.find("jsb_TexCoord" + std::to_string(i)) != std::string::npos)
+                          pre << "in vec4 jsb_TexCoord" << i << ";\n";
+              }
+              r.source = pre.str() + body;
+              return r;
+          }
+          JSB_EOF
+          cat > _jsb/src/shaderpack.h <<'JSB_EOF'
+          #pragma once
+          #include <string>
+          #include <vector>
+
+          struct ProgramSource {
+              std::string name;
+              std::string vsh;
+              std::string fsh;
+          };
+
+          struct ShaderPack {
+              std::string name;
+              std::vector<ProgramSource> composites; // composite, composite1 ... composite15 in order
+              ProgramSource finalPass;
+              bool hasFinal = false;
+              int bufferCount = 1; // how many colortex buffers the pack touches (1..8)
+          };
+
+          // packDir contains a "shaders" folder (an extracted Java shader pack).
+          bool loadPack(const std::string& packDir, ShaderPack& out, std::string& err);
+          JSB_EOF
+          cat > _jsb/src/shaderpack.cpp <<'JSB_EOF'
+          #include "shaderpack.h"
+          #include "glsl_translate.h"
+          #include <algorithm>
+          #include <cctype>
+          #include <fstream>
+          #include <sstream>
+          #include <sys/stat.h>
+
+          static bool isFile(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
+          static bool isDir(const std::string& p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode); }
+          static bool readFile(const std::string& p, std::string& out) {
+              std::ifstream f(p, std::ios::binary);
+              if (!f) return false;
+              std::stringstream ss; ss << f.rdbuf(); out = ss.str();
+              return true;
+          }
+          static std::string dirOf(const std::string& p) {
+              size_t s = p.find_last_of('/');
+              return s == std::string::npos ? "." : p.substr(0, s);
+          }
+
+          // Textual #include expansion (conditionals stay in place, so semantics are preserved).
+          static bool expand(const std::string& path, const std::string& root, int depth, std::string& out, std::string& err) {
+              if (depth > 16) { err = "include depth exceeded at " + path; return false; }
+              std::string text;
+              if (!readFile(path, text)) { err = "cannot read " + path; return false; }
+              std::istringstream in(text);
+              std::string line;
+              while (std::getline(in, line)) {
+                  if (!line.empty() && line.back() == '\r') line.pop_back();
+                  size_t i = line.find_first_not_of(" \t");
+                  if (i != std::string::npos && line.compare(i, 8, "#include") == 0) {
+                      size_t q1 = line.find('"', i);
+                      size_t q2 = q1 == std::string::npos ? q1 : line.find('"', q1 + 1);
+                      if (q2 == std::string::npos) { err = "bad #include in " + path + ": " + line; return false; }
+                      std::string inc = line.substr(q1 + 1, q2 - q1 - 1);
+                      std::string target = (!inc.empty() && inc[0] == '/') ? root + inc : dirOf(path) + "/" + inc;
+                      if (!expand(target, root, depth + 1, out, err)) return false;
+                      continue;
+                  }
+                  out += line;
+                  out += '\n';
+              }
+              return true;
+          }
+
+          static bool hasIdent(const std::string& s, const std::string& id) {
+              size_t pos = 0;
+              while ((pos = s.find(id, pos)) != std::string::npos) {
+                  size_t e = pos + id.size();
+                  bool l = pos == 0 || !(std::isalnum((unsigned char)s[pos - 1]) || s[pos - 1] == '_');
+                  bool r = e >= s.size() || !(std::isalnum((unsigned char)s[e]) || s[e] == '_');
+                  if (l && r) return true;
+                  pos = e;
+              }
+              return false;
+          }
+
+          static void scanBuffers(const std::string& src, int& maxIdx) {
+              for (int i = 0; i < 16; i++)
+                  if (hasIdent(src, "colortex" + std::to_string(i))) maxIdx = std::max(maxIdx, i);
+              static const char* legacy[] = {"gcolor", "gdepth", "gnormal", nullptr, "gaux1", "gaux2", "gaux3", "gaux4"};
+              for (int i = 0; i < 8; i++)
+                  if (legacy[i] && hasIdent(src, legacy[i])) maxIdx = std::max(maxIdx, i);
+              if (src.find("sampler2D composite") != std::string::npos) maxIdx = std::max(maxIdx, 3);
+              for (int d : parseDrawBuffers(src)) maxIdx = std::max(maxIdx, d);
+          }
+
+          static bool loadProgram(const std::string& root, const std::string& name, ProgramSource& out, int& maxIdx, std::string& err) {
+              std::string v = root + "/" + name + ".vsh", f = root + "/" + name + ".fsh";
+              if (!isFile(v) || !isFile(f)) return false;
+              out.name = name;
+              out.vsh.clear(); out.fsh.clear();
+              if (!expand(v, root, 0, out.vsh, err) || !expand(f, root, 0, out.fsh, err)) return false;
+              scanBuffers(out.fsh, maxIdx);
+              return true;
+          }
+
+          bool loadPack(const std::string& packDir, ShaderPack& out, std::string& err) {
+              std::string root = packDir + "/shaders";
+              if (!isDir(root)) { err = "no 'shaders' folder in " + packDir + " (extract the pack zip so shaders/ is directly inside)"; return false; }
+              out = ShaderPack();
+              out.name = packDir.substr(packDir.find_last_of('/') + 1);
+              int maxIdx = 0;
+              for (int i = 0; i < 16; i++) {
+                  std::string name = i == 0 ? "composite" : "composite" + std::to_string(i);
+                  ProgramSource p;
+                  std::string e;
+                  if (loadProgram(root, name, p, maxIdx, e)) out.composites.push_back(p);
+                  else if (!e.empty()) { err = e; return false; }
+              }
+              std::string e;
+              out.hasFinal = loadProgram(root, "final", out.finalPass, maxIdx, e);
+              if (!e.empty()) { err = e; return false; }
+              if (out.composites.empty() && !out.hasFinal) { err = "pack has no composite*/final programs (only post-process stages are supported)"; return false; }
+              out.bufferCount = std::min(8, std::max(1, maxIdx + 1));
+              return true;
+          }
+          JSB_EOF
+      - name: Write project sources (part 2 of 3, renderer and hook)
         run: |
-          set -eu
-          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
-          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
-            NDK="$(ls -d /usr/local/lib/android/sdk/ndk/* 2>/dev/null | sort -V | tail -n 1)"
+          cat > _jsb/src/renderer.h <<'JSB_EOF'
+          #pragma once
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <string>
+          #include <vector>
+          #include "shaderpack.h"
+
+          struct BridgeConfig {
+              bool enabled = true;
+              std::string pack = "demo";
+              float scale = 1.0f; // internal resolution scale for the post-process buffers (0.25 - 1.0)
+          };
+
+          struct UniformBinding { GLint loc; GLenum type; std::string name; };
+          struct GLProgram {
+              GLuint prog = 0;
+              std::vector<int> drawBuffers;
+              std::vector<UniformBinding> uniforms;
+              GLint locMvp = -1;
+          };
+
+          class Renderer {
+          public:
+              void setModDir(const std::string& d) { modDir_ = d; }
+              // Called on the game's render thread right before the frame is presented.
+              void onSwap(EGLDisplay d, EGLSurface s);
+
+          private:
+              void checkConfig();
+              void releaseGL();
+              bool ensureBuilt(int W, int H);
+              bool allocate(int W, int H);
+              bool buildProgram(const ProgramSource& src, GLProgram& out);
+              void runPasses(int W, int H);
+              void runPass(const GLProgram& p, int vw, int vh, bool toScreen);
+
+              std::string modDir_;
+              BridgeConfig cfg_;
+              long cfgMtime_ = -1;
+              bool disabled_ = false;      // hard stop after an exception / unsupported context
+              bool packLoaded_ = false, packOk_ = false, texReady_ = false, useHalf_ = true;
+              EGLContext ctx_ = EGL_NO_CONTEXT;
+              int W_ = 0, H_ = 0, tw_ = 0, th_ = 0, bufCount_ = 1;
+              unsigned frame_ = 0;
+              ShaderPack pack_;
+              std::vector<GLProgram> passes_;
+              GLProgram final_;
+              GLuint main_[8] = {0}, alt_[8] = {0};
+              GLuint fbo_ = 0, vao_ = 0, vbo_ = 0, dummyTex_ = 0, noiseTex_ = 0;
+          };
+
+          Renderer& renderer();
+          JSB_EOF
+          cat > _jsb/src/renderer.cpp <<'JSB_EOF'
+          #include "renderer.h"
+          #include "glsl_translate.h"
+          #include "log.h"
+          #include <algorithm>
+          #include <chrono>
+          #include <cmath>
+          #include <cstring>
+          #include <fstream>
+          #include <sys/stat.h>
+          #include <unordered_map>
+
+          Renderer& renderer() { static Renderer r; return r; }
+
+          // ---------------------------------------------------------------- config
+          static BridgeConfig parseConfig(const std::string& path) {
+              BridgeConfig c;
+              std::ifstream f(path);
+              std::string line;
+              while (std::getline(f, line)) {
+                  if (!line.empty() && line.back() == '\r') line.pop_back();
+                  size_t eq = line.find('=');
+                  if (eq == std::string::npos || line[0] == '#') continue;
+                  std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+                  while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+                  if (k == "enabled") c.enabled = !(v == "0" || v == "false");
+                  else if (k == "pack") c.pack = v;
+                  else if (k == "scale") { c.scale = (float)atof(v.c_str()); if (c.scale < 0.25f) c.scale = 0.25f; if (c.scale > 1.0f) c.scale = 1.0f; }
+              }
+              return c;
+          }
+
+          void Renderer::checkConfig() {
+              std::string path = modDir_ + "/config.txt";
+              struct stat st;
+              long m = stat(path.c_str(), &st) == 0 ? (long)st.st_mtime : 0;
+              if (m == cfgMtime_) return;
+              BridgeConfig old = cfg_;
+              cfg_ = parseConfig(path);
+              bool first = cfgMtime_ == -1;
+              cfgMtime_ = m;
+              jsb_log("config: enabled=%d pack=%s scale=%.2f", cfg_.enabled, cfg_.pack.c_str(), cfg_.scale);
+              if (!first && (old.pack != cfg_.pack || old.scale != cfg_.scale)) { releaseGL(); disabled_ = false; }
+          }
+
+          // ---------------------------------------------------------------- math helpers (column-major)
+          static void perspective(float* m, float fovDeg, float aspect, float n, float f) {
+              float t = 1.0f / tanf(fovDeg * 3.14159265f / 360.0f);
+              memset(m, 0, 16 * sizeof(float));
+              m[0] = t / aspect; m[5] = t; m[10] = (f + n) / (n - f); m[11] = -1.0f; m[14] = 2.0f * f * n / (n - f);
+          }
+          static void perspectiveInverse(float* m, float fovDeg, float aspect, float n, float f) {
+              float t = 1.0f / tanf(fovDeg * 3.14159265f / 360.0f);
+              memset(m, 0, 16 * sizeof(float));
+              m[0] = aspect / t; m[5] = 1.0f / t; m[11] = (n - f) / (2.0f * f * n); m[14] = -1.0f; m[15] = (f + n) / (2.0f * f * n);
+          }
+          static void identity(float* m) { memset(m, 0, 16 * sizeof(float)); m[0] = m[5] = m[10] = m[15] = 1.0f; }
+
+          // ---------------------------------------------------------------- uniform tables
+          enum UId {
+              U_viewWidth = 1, U_viewHeight, U_aspectRatio, U_frameTimeCounter, U_frameTime, U_frameCounter, U_near, U_far,
+              U_rainStrength, U_wetness, U_sunAngle, U_worldTime, U_worldDay, U_moonPhase, U_isEyeInWater, U_eyeAltitude,
+              U_blindness, U_nightVision, U_screenBrightness, U_centerDepthSmooth, U_cameraPosition, U_previousCameraPosition,
+              U_sunPosition, U_moonPosition, U_upPosition, U_skyColor, U_fogColor, U_shadowLightPosition,
+              U_gbufferProjection, U_gbufferProjectionInverse, U_gbufferPreviousProjection,
+              U_gbufferModelView, U_gbufferModelViewInverse, U_gbufferPreviousModelView, U_jsbMvp
+          };
+          static const std::unordered_map<std::string, int>& uniformIds() {
+              static const std::unordered_map<std::string, int> m = {
+                  {"viewWidth", U_viewWidth}, {"viewHeight", U_viewHeight}, {"aspectRatio", U_aspectRatio},
+                  {"frameTimeCounter", U_frameTimeCounter}, {"frameTime", U_frameTime}, {"frameCounter", U_frameCounter},
+                  {"near", U_near}, {"far", U_far}, {"rainStrength", U_rainStrength}, {"wetness", U_wetness},
+                  {"sunAngle", U_sunAngle}, {"worldTime", U_worldTime}, {"worldDay", U_worldDay}, {"moonPhase", U_moonPhase},
+                  {"isEyeInWater", U_isEyeInWater}, {"eyeAltitude", U_eyeAltitude}, {"blindness", U_blindness},
+                  {"nightVision", U_nightVision}, {"screenBrightness", U_screenBrightness}, {"centerDepthSmooth", U_centerDepthSmooth},
+                  {"cameraPosition", U_cameraPosition}, {"previousCameraPosition", U_previousCameraPosition},
+                  {"sunPosition", U_sunPosition}, {"moonPosition", U_moonPosition}, {"upPosition", U_upPosition},
+                  {"skyColor", U_skyColor}, {"fogColor", U_fogColor}, {"shadowLightPosition", U_shadowLightPosition},
+                  {"gbufferProjection", U_gbufferProjection}, {"gbufferProjectionInverse", U_gbufferProjectionInverse},
+                  {"gbufferPreviousProjection", U_gbufferPreviousProjection}, {"gbufferModelView", U_gbufferModelView},
+                  {"gbufferModelViewInverse", U_gbufferModelViewInverse}, {"gbufferPreviousModelView", U_gbufferPreviousModelView},
+                  {"jsb_MVP", U_jsbMvp}};
+              return m;
+          }
+
+          static bool isSamplerType(GLenum t) {
+              return t == GL_SAMPLER_2D || t == GL_SAMPLER_2D_SHADOW || t == GL_SAMPLER_3D || t == GL_SAMPLER_CUBE ||
+                     t == GL_INT_SAMPLER_2D || t == GL_UNSIGNED_INT_SAMPLER_2D;
+          }
+
+          // texture units: 0-7 colortex, 8 = depth/shadow placeholder, 9 = noise
+          static int samplerUnit(const std::string& n) {
+              if (n.compare(0, 8, "colortex") == 0 && n.size() > 8) { int i = atoi(n.c_str() + 8); return i >= 0 && i < 8 ? i : 8; }
+              if (n == "gcolor") return 0;
+              if (n == "gdepth") return 1;
+              if (n == "gnormal") return 2;
+              if (n == "composite") return 3;
+              if (n.compare(0, 4, "gaux") == 0 && n.size() == 5 && n[4] >= '1' && n[4] <= '4') return 3 + (n[4] - '0');
+              if (n == "noisetex") return 9;
+              return 8; // depthtex*, shadowtex*, shadowcolor*, unknown: placeholder
+          }
+
+          struct FrameInfo { float w, h, t; int frame; };
+
+          static void setUniforms(const GLProgram& p, const FrameInfo& fi) {
+              float proj[16], projInv[16], ident[16];
+              float aspect = fi.w / fi.h;
+              perspective(proj, 70.0f, aspect, 0.05f, 256.0f);
+              perspectiveInverse(projInv, 70.0f, aspect, 0.05f, 256.0f);
+              identity(ident);
+              static const float ortho[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, -1, 0, -1, -1, 0, 1}; // maps [0,1] quad to clip space
+              for (const auto& u : p.uniforms) {
+                  if (isSamplerType(u.type)) { glUniform1i(u.loc, samplerUnit(u.name)); continue; }
+                  auto it = uniformIds().find(u.name);
+                  if (it == uniformIds().end()) continue;
+                  auto S = [&](float v) {
+                      if (u.type == GL_INT || u.type == GL_BOOL) glUniform1i(u.loc, (int)v); else glUniform1f(u.loc, v);
+                  };
+                  auto V3 = [&](float a, float b, float c) {
+                      if (u.type == GL_FLOAT_VEC3) glUniform3f(u.loc, a, b, c); else if (u.type == GL_FLOAT_VEC4) glUniform4f(u.loc, a, b, c, 1.0f);
+                  };
+                  auto M = [&](const float* m) { if (u.type == GL_FLOAT_MAT4) glUniformMatrix4fv(u.loc, 1, GL_FALSE, m); };
+                  switch (it->second) {
+                      case U_viewWidth: S(fi.w); break;
+                      case U_viewHeight: S(fi.h); break;
+                      case U_aspectRatio: S(aspect); break;
+                      case U_frameTimeCounter: S(fi.t); break;
+                      case U_frameTime: S(1.0f / 30.0f); break;
+                      case U_frameCounter: S((float)fi.frame); break;
+                      case U_near: S(0.05f); break;
+                      case U_far: S(256.0f); break;
+                      case U_rainStrength: case U_wetness: case U_blindness: case U_nightVision: case U_isEyeInWater: case U_moonPhase: case U_worldDay: S(0.0f); break;
+                      case U_sunAngle: S(0.0f); break;
+                      case U_worldTime: S(6000.0f); break;          // fixed noon until real time is hooked
+                      case U_eyeAltitude: S(64.0f); break;
+                      case U_screenBrightness: S(0.5f); break;
+                      case U_centerDepthSmooth: S(0.5f); break;
+                      case U_cameraPosition: case U_previousCameraPosition: V3(0.0f, 64.0f, 0.0f); break;
+                      case U_sunPosition: case U_shadowLightPosition: case U_upPosition: V3(0.0f, 100.0f, 0.0f); break;
+                      case U_moonPosition: V3(0.0f, -100.0f, 0.0f); break;
+                      case U_skyColor: V3(0.47f, 0.65f, 1.0f); break;
+                      case U_fogColor: V3(0.75f, 0.85f, 1.0f); break;
+                      case U_gbufferProjection: case U_gbufferPreviousProjection: M(proj); break;
+                      case U_gbufferProjectionInverse: M(projInv); break;
+                      case U_gbufferModelView: case U_gbufferModelViewInverse: case U_gbufferPreviousModelView: M(ident); break;
+                      case U_jsbMvp: M(ortho); break;
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------- GL state guard
+          struct StateGuard {
+              GLint prog, readFb, drawFb, vao, arrayBuf, unpackBuf, activeTex, vp[4], tex[10], samp[10];
+              GLboolean blend, depth, cull, scissor, stencil, dither, cmask[4];
+              StateGuard() {
+                  while (glGetError() != GL_NO_ERROR) {}
+                  glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+                  glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFb);
+                  glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFb);
+                  glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+                  glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuf);
+                  glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuf);
+                  glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
+                  glGetIntegerv(GL_VIEWPORT, vp);
+                  for (int u = 0; u < 10; u++) {
+                      glActiveTexture(GL_TEXTURE0 + u);
+                      glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex[u]);
+                      glGetIntegerv(GL_SAMPLER_BINDING, &samp[u]);
+                  }
+                  blend = glIsEnabled(GL_BLEND); depth = glIsEnabled(GL_DEPTH_TEST); cull = glIsEnabled(GL_CULL_FACE);
+                  scissor = glIsEnabled(GL_SCISSOR_TEST); stencil = glIsEnabled(GL_STENCIL_TEST); dither = glIsEnabled(GL_DITHER);
+                  glGetBooleanv(GL_COLOR_WRITEMASK, cmask);
+                  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+              }
+              ~StateGuard() {
+                  for (int u = 0; u < 10; u++) {
+                      glActiveTexture(GL_TEXTURE0 + u);
+                      glBindTexture(GL_TEXTURE_2D, tex[u]);
+                      glBindSampler(u, samp[u]);
+                  }
+                  glActiveTexture(activeTex);
+                  glBindFramebuffer(GL_READ_FRAMEBUFFER, readFb);
+                  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFb);
+                  glUseProgram(prog);
+                  glBindVertexArray(vao);
+                  glBindBuffer(GL_ARRAY_BUFFER, arrayBuf);
+                  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpackBuf);
+                  glViewport(vp[0], vp[1], vp[2], vp[3]);
+                  auto en = [](GLenum cap, GLboolean on) { if (on) glEnable(cap); else glDisable(cap); };
+                  en(GL_BLEND, blend); en(GL_DEPTH_TEST, depth); en(GL_CULL_FACE, cull);
+                  en(GL_SCISSOR_TEST, scissor); en(GL_STENCIL_TEST, stencil); en(GL_DITHER, dither);
+                  glColorMask(cmask[0], cmask[1], cmask[2], cmask[3]);
+                  while (glGetError() != GL_NO_ERROR) {} // never leak our GL errors into the game
+              }
+          };
+
+          // ---------------------------------------------------------------- shaders
+          static const char* kPassVsh = "#version 120\nvarying vec2 texcoord;\nvoid main(){gl_Position=ftransform();texcoord=gl_MultiTexCoord0.xy;}\n";
+          static const char* kPassFsh = "#version 120\nuniform sampler2D colortex0;\nvarying vec2 texcoord;\nvoid main(){gl_FragData[0]=texture2D(colortex0,texcoord);}\n";
+
+          static GLuint compile(GLenum type, const std::string& src, const std::string& label) {
+              GLuint s = glCreateShader(type);
+              const char* c = src.c_str();
+              glShaderSource(s, 1, &c, nullptr);
+              glCompileShader(s);
+              GLint ok = 0;
+              glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+              if (!ok) {
+                  char log[2048] = {0};
+                  glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+                  jsb_log("COMPILE FAILED %s: %s", label.c_str(), log);
+                  glDeleteShader(s);
+                  return 0;
+              }
+              return s;
+          }
+
+          bool Renderer::buildProgram(const ProgramSource& src, GLProgram& out) {
+              TranslateResult v = translateToEs(src.vsh, ShaderStage::Vertex);
+              TranslateResult f = translateToEs(src.fsh, ShaderStage::Fragment);
+              std::string dir = modDir_ + "/translated";
+              mkdir(dir.c_str(), 0755);
+              std::ofstream(dir + "/" + src.name + ".vert.glsl") << v.source;
+              std::ofstream(dir + "/" + src.name + ".frag.glsl") << f.source;
+              GLuint vs = compile(GL_VERTEX_SHADER, v.source, src.name + ".vsh");
+              GLuint fs = compile(GL_FRAGMENT_SHADER, f.source, src.name + ".fsh");
+              if (!vs || !fs) { if (vs) glDeleteShader(vs); if (fs) glDeleteShader(fs); return false; }
+              GLuint prog = glCreateProgram();
+              glAttachShader(prog, vs);
+              glAttachShader(prog, fs);
+              glBindAttribLocation(prog, 0, "jsb_Vertex");
+              glBindAttribLocation(prog, 1, "jsb_MultiTexCoord0");
+              glLinkProgram(prog);
+              glDeleteShader(vs);
+              glDeleteShader(fs);
+              GLint ok = 0;
+              glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+              if (!ok) {
+                  char log[2048] = {0};
+                  glGetProgramInfoLog(prog, sizeof(log) - 1, nullptr, log);
+                  jsb_log("LINK FAILED %s: %s", src.name.c_str(), log);
+                  glDeleteProgram(prog);
+                  return false;
+              }
+              out = GLProgram();
+              out.prog = prog;
+              for (int d : f.drawBuffers) if (d >= 0 && d < 8 && out.drawBuffers.size() < 8) out.drawBuffers.push_back(d);
+              if (out.drawBuffers.empty()) out.drawBuffers.push_back(0);
+              GLint n = 0;
+              glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &n);
+              for (GLint i = 0; i < n; i++) {
+                  char name[128]; GLsizei len = 0; GLint size = 0; GLenum type = 0;
+                  glGetActiveUniform(prog, i, sizeof(name) - 1, &len, &size, &type, name);
+                  std::string nm(name, len);
+                  size_t br = nm.find('[');
+                  if (br != std::string::npos) nm = nm.substr(0, br);
+                  GLint loc = glGetUniformLocation(prog, name);
+                  if (loc >= 0) out.uniforms.push_back({loc, type, nm});
+              }
+              jsb_log("built %s (%zu uniforms, %zu draw buffers)", src.name.c_str(), out.uniforms.size(), out.drawBuffers.size());
+              return true;
+          }
+
+          // ---------------------------------------------------------------- resources
+          void Renderer::releaseGL() {
+              // Only valid while the owning context is current (we call it from onSwap).
+              for (int i = 0; i < 8; i++) {
+                  if (main_[i]) glDeleteTextures(1, &main_[i]);
+                  if (alt_[i]) glDeleteTextures(1, &alt_[i]);
+                  main_[i] = alt_[i] = 0;
+              }
+              for (auto& p : passes_) if (p.prog) glDeleteProgram(p.prog);
+              if (final_.prog) glDeleteProgram(final_.prog);
+              passes_.clear();
+              final_ = GLProgram();
+              if (fbo_) glDeleteFramebuffers(1, &fbo_);
+              if (vao_) glDeleteVertexArrays(1, &vao_);
+              if (vbo_) glDeleteBuffers(1, &vbo_);
+              if (dummyTex_) glDeleteTextures(1, &dummyTex_);
+              if (noiseTex_) glDeleteTextures(1, &noiseTex_);
+              fbo_ = vao_ = vbo_ = dummyTex_ = noiseTex_ = 0;
+              packLoaded_ = packOk_ = texReady_ = false;
+          }
+
+          static GLuint makeTex(int w, int h, GLint internal, GLenum fmt, GLenum type, const void* data, GLint filter) {
+              GLuint t = 0;
+              glGenTextures(1, &t);
+              glBindTexture(GL_TEXTURE_2D, t);
+              glTexImage2D(GL_TEXTURE_2D, 0, internal, w, h, 0, fmt, type, data);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, filter == GL_NEAREST ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+              glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, filter == GL_NEAREST ? GL_REPEAT : GL_CLAMP_TO_EDGE);
+              return t;
+          }
+
+          bool Renderer::allocate(int W, int H) {
+              for (int attempt = 0; attempt < 2; attempt++) {
+                  for (int i = 0; i < 8; i++) {
+                      if (main_[i]) glDeleteTextures(1, &main_[i]);
+                      if (alt_[i]) glDeleteTextures(1, &alt_[i]);
+                      main_[i] = alt_[i] = 0;
+                  }
+                  tw_ = std::max(1, (int)(W * cfg_.scale));
+                  th_ = std::max(1, (int)(H * cfg_.scale));
+                  GLint internal = useHalf_ ? GL_RGBA16F : GL_RGBA8;
+                  GLenum type = useHalf_ ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE;
+                  for (int i = 0; i < bufCount_; i++) {
+                      main_[i] = makeTex(tw_, th_, internal, GL_RGBA, type, nullptr, GL_LINEAR);
+                      alt_[i] = makeTex(tw_, th_, internal, GL_RGBA, type, nullptr, GL_LINEAR);
+                  }
+                  if (!fbo_) glGenFramebuffers(1, &fbo_);
+                  glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+                  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, main_[0], 0);
+                  GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+                  if (st != GL_FRAMEBUFFER_COMPLETE) {
+                      jsb_log("FBO incomplete (0x%x) with %s buffers", st, useHalf_ ? "RGBA16F" : "RGBA8");
+                      if (useHalf_) { useHalf_ = false; continue; }
+                      return false;
+                  }
+                  // clear every buffer once
+                  glClearColor(0, 0, 0, 1);
+                  for (int i = 0; i < bufCount_; i++) {
+                      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, main_[i], 0);
+                      glClear(GL_COLOR_BUFFER_BIT);
+                      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, alt_[i], 0);
+                      glClear(GL_COLOR_BUFFER_BIT);
+                  }
+                  if (!dummyTex_) {
+                      const unsigned char white[4] = {255, 255, 255, 255};
+                      dummyTex_ = makeTex(1, 1, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, white, GL_NEAREST);
+                  }
+                  if (!noiseTex_) {
+                      unsigned char noise[64 * 64 * 4];
+                      unsigned s = 12345u;
+                      for (auto& b : noise) { s = s * 1664525u + 1013904223u; b = (unsigned char)(s >> 24); }
+                      noiseTex_ = makeTex(64, 64, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, noise, GL_NEAREST);
+                  }
+                  if (!vao_) {
+                      static const float quad[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+                      glGenVertexArrays(1, &vao_);
+                      glGenBuffers(1, &vbo_);
+                      glBindVertexArray(vao_);
+                      glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+                      glBufferData(GL_ARRAY_BUFFER, sizeof(quad), quad, GL_STATIC_DRAW);
+                      for (GLuint a = 0; a < 2; a++) {
+                          glEnableVertexAttribArray(a);
+                          glVertexAttribPointer(a, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+                      }
+                  }
+                  W_ = W; H_ = H;
+                  texReady_ = true;
+                  jsb_log("allocated %d buffer(s) at %dx%d (screen %dx%d, %s)", bufCount_, tw_, th_, W, H, useHalf_ ? "RGBA16F" : "RGBA8");
+                  return true;
+              }
+              return false;
+          }
+
+          bool Renderer::ensureBuilt(int W, int H) {
+              if (!packLoaded_) {
+                  packLoaded_ = true;
+                  packOk_ = false;
+                  std::string err;
+                  std::string dir = modDir_ + "/shaderpacks/" + cfg_.pack;
+                  if (!loadPack(dir, pack_, err)) { jsb_log("pack '%s' not loaded: %s", cfg_.pack.c_str(), err.c_str()); return false; }
+                  bufCount_ = pack_.bufferCount;
+                  const char* ext = (const char*)glGetString(GL_EXTENSIONS);
+                  useHalf_ = ext && (strstr(ext, "GL_EXT_color_buffer_float") || strstr(ext, "GL_EXT_color_buffer_half_float"));
+                  passes_.clear();
+                  for (const auto& c : pack_.composites) {
+                      GLProgram gp;
+                      if (!buildProgram(c, gp)) { jsb_log("disabled: composite '%s' failed (see translated/ folder)", c.name.c_str()); return false; }
+                      passes_.push_back(gp);
+                  }
+                  ProgramSource fin = pack_.hasFinal ? pack_.finalPass : ProgramSource{"final_builtin", kPassVsh, kPassFsh};
+                  if (!buildProgram(fin, final_)) { jsb_log("disabled: final pass failed"); return false; }
+                  packOk_ = true;
+                  texReady_ = false;
+                  jsb_log("pack '%s' ready: %zu composite pass(es)", cfg_.pack.c_str(), passes_.size());
+              }
+              if (!packOk_) return false;
+              if (!texReady_ || W != W_ || H != H_) {
+                  if (!allocate(W, H)) { packOk_ = false; jsb_log("disabled: buffer allocation failed"); return false; }
+              }
+              return true;
+          }
+
+          // ---------------------------------------------------------------- drawing
+          void Renderer::runPass(const GLProgram& p, int vw, int vh, bool toScreen) {
+              glUseProgram(p.prog);
+              for (int i = 0; i < 8; i++) {
+                  glActiveTexture(GL_TEXTURE0 + i);
+                  glBindTexture(GL_TEXTURE_2D, i < bufCount_ ? main_[i] : dummyTex_);
+                  glBindSampler(i, 0);
+              }
+              glActiveTexture(GL_TEXTURE8); glBindTexture(GL_TEXTURE_2D, dummyTex_); glBindSampler(8, 0);
+              glActiveTexture(GL_TEXTURE9); glBindTexture(GL_TEXTURE_2D, noiseTex_); glBindSampler(9, 0);
+              static const auto t0 = std::chrono::steady_clock::now();
+              float t = std::fmod(std::chrono::duration<float>(std::chrono::steady_clock::now() - t0).count(), 3600.0f);
+              setUniforms(p, FrameInfo{(float)tw_, (float)th_, t, (int)frame_});
+              if (toScreen) {
+                  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              } else {
+                  glBindFramebuffer(GL_FRAMEBUFFER, fbo_);
+                  GLenum bufs[8];
+                  for (size_t k = 0; k < p.drawBuffers.size(); k++) {
+                      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, alt_[p.drawBuffers[k]], 0);
+                      bufs[k] = GL_COLOR_ATTACHMENT0 + k;
+                  }
+                  glDrawBuffers((GLsizei)p.drawBuffers.size(), bufs);
+              }
+              glViewport(0, 0, vw, vh);
+              glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+              if (!toScreen)
+                  for (int d : p.drawBuffers) std::swap(main_[d], alt_[d]); // what was just written becomes the readable buffer
+          }
+
+          void Renderer::runPasses(int W, int H) {
+              // 1) copy the finished game frame into colortex0
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo_);
+              glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, main_[0], 0);
+              GLenum a0 = GL_COLOR_ATTACHMENT0;
+              glDrawBuffers(1, &a0);
+              glDisable(GL_SCISSOR_TEST);
+              glBlitFramebuffer(0, 0, W, H, 0, 0, tw_, th_, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+
+              // 2) fixed state for fullscreen passes
+              glBindVertexArray(vao_);
+              glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE);
+              glDisable(GL_STENCIL_TEST); glDisable(GL_SCISSOR_TEST); glDisable(GL_DITHER);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+              for (const auto& p : passes_) runPass(p, tw_, th_, false);
+              runPass(final_, W, H, true);
+          }
+
+          void Renderer::onSwap(EGLDisplay d, EGLSurface s) {
+              if (disabled_) return;
+              try {
+                  if (frame_ % 120 == 0) checkConfig();
+                  ++frame_;
+                  if (!cfg_.enabled) return;
+                  EGLContext ctx = eglGetCurrentContext();
+                  if (ctx == EGL_NO_CONTEXT) return;
+                  if (ctx != ctx_) {
+                      // New or different context: our old handles belong to someone else, just forget them.
+                      ctx_ = ctx;
+                      for (int i = 0; i < 8; i++) main_[i] = alt_[i] = 0;
+                      passes_.clear(); final_ = GLProgram();
+                      fbo_ = vao_ = vbo_ = dummyTex_ = noiseTex_ = 0;
+                      packLoaded_ = packOk_ = texReady_ = false;
+                      const char* ver = (const char*)glGetString(GL_VERSION);
+                      jsb_log("GL context %p: %s | %s", ctx, ver ? ver : "?", (const char*)glGetString(GL_RENDERER));
+                      if (!ver || strstr(ver, "OpenGL ES 3") == nullptr) { jsb_log("disabled: need OpenGL ES 3.x"); disabled_ = true; return; }
+                  }
+                  EGLint w = 0, h = 0;
+                  eglQuerySurface(d, s, EGL_WIDTH, &w);
+                  eglQuerySurface(d, s, EGL_HEIGHT, &h);
+                  if (w <= 0 || h <= 0) return;
+                  StateGuard guard;
+                  if (!ensureBuilt(w, h)) return;
+                  runPasses(w, h);
+              } catch (...) {
+                  jsb_log("exception in onSwap: bridge disabled");
+                  disabled_ = true;
+              }
+          }
+          JSB_EOF
+          cat > _jsb/src/hook.h <<'JSB_EOF'
+          #pragma once
+          void jsb_start_hooking();
+          JSB_EOF
+          cat > _jsb/src/hook.cpp <<'JSB_EOF'
+          // Finds function pointers to eglSwapBuffers inside libminecraftpe.so's data/GOT pages and swaps them
+          // for our wrappers. No relocation parsing and no inline patching, so Thumb/ARM mode doesn't matter.
+          #include "hook.h"
+          #include "log.h"
+          #include "renderer.h"
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <dlfcn.h>
+          #include <string>
+          #include <sys/mman.h>
+          #include <thread>
+          #include <vector>
+          #include <unistd.h>
+
+          typedef EGLBoolean (*SwapFn)(EGLDisplay, EGLSurface);
+          typedef EGLBoolean (*SwapDamageFn)(EGLDisplay, EGLSurface, EGLint*, EGLint);
+          typedef __eglMustCastToProperFunctionPointerType (*GetProcFn)(const char*);
+
+          static SwapFn real_swap = nullptr;
+          static SwapDamageFn real_swap_damage = nullptr;
+          static GetProcFn real_getproc = nullptr;
+          static unsigned long long g_swapCalls = 0;
+
+          static EGLBoolean hk_swap(EGLDisplay d, EGLSurface s) {
+              if (++g_swapCalls == 1) jsb_log("first eglSwapBuffers hit: the GLES hook works");
+              renderer().onSwap(d, s);
+              return real_swap(d, s);
+          }
+          static EGLBoolean hk_swap_damage(EGLDisplay d, EGLSurface s, EGLint* r, EGLint n) {
+              if (++g_swapCalls == 1) jsb_log("first eglSwapBuffersWithDamage hit: the GLES hook works");
+              renderer().onSwap(d, s);
+              return real_swap_damage(d, s, r, n);
+          }
+          static __eglMustCastToProperFunctionPointerType hk_getproc(const char* name) {
+              auto p = real_getproc(name);
+              if (!name || !p) return p;
+              if (!strcmp(name, "eglSwapBuffers")) return (__eglMustCastToProperFunctionPointerType)hk_swap;
+              if (!strcmp(name, "eglSwapBuffersWithDamageKHR") || !strcmp(name, "eglSwapBuffersWithDamageEXT")) {
+                  if (!real_swap_damage) real_swap_damage = (SwapDamageFn)p;
+                  return (__eglMustCastToProperFunctionPointerType)hk_swap_damage;
+              }
+              return p;
+          }
+
+          // Replace every word equal to oldv with newv inside non-executable mappings of libminecraftpe.so.
+          // newv == 0 only counts.
+          static int patchPointers(uintptr_t oldv, uintptr_t newv) {
+              if (!oldv) return 0;
+              FILE* f = fopen("/proc/self/maps", "r");
+              if (!f) return 0;
+              struct Region { uintptr_t a, b; std::string perms; };
+              std::vector<Region> regs;
+              char line[1024];
+              while (fgets(line, sizeof(line), f)) {
+                  if (!strstr(line, "libminecraftpe.so")) continue;
+                  unsigned long a, b; char perms[8] = {0};
+                  if (sscanf(line, "%lx-%lx %7s", &a, &b, perms) != 3) continue;
+                  if (perms[0] != 'r' || perms[2] == 'x') continue;
+                  regs.push_back({a, b, perms});
+              }
+              fclose(f);
+              long ps = sysconf(_SC_PAGESIZE);
+              int hits = 0;
+              for (const auto& r : regs) {
+                  bool writable = r.perms[1] == 'w';
+                  for (uintptr_t p = r.a; p + sizeof(uintptr_t) <= r.b; p += sizeof(uintptr_t)) {
+                      if (*(volatile uintptr_t*)p != oldv) continue;
+                      hits++;
+                      if (!newv) continue;
+                      uintptr_t page = p & ~(uintptr_t)(ps - 1);
+                      if (!writable && mprotect((void*)page, ps, PROT_READ | PROT_WRITE) != 0) { jsb_log("mprotect failed at %p", (void*)page); continue; }
+                      *(volatile uintptr_t*)p = newv;
+                      if (!writable) mprotect((void*)page, ps, PROT_READ);
+                  }
+              }
+              return hits;
+          }
+
+          void jsb_start_hooking() {
+              std::thread([] {
+                  void* egl = dlopen("libEGL.so", RTLD_NOW);
+                  if (!egl) { jsb_log("dlopen libEGL.so failed"); return; }
+                  real_swap = (SwapFn)dlsym(egl, "eglSwapBuffers");
+                  real_swap_damage = (SwapDamageFn)dlsym(egl, "eglSwapBuffersWithDamageKHR");
+                  if (!real_swap_damage) real_swap_damage = (SwapDamageFn)dlsym(egl, "eglSwapBuffersWithDamageEXT");
+                  real_getproc = (GetProcFn)dlsym(egl, "eglGetProcAddress");
+                  if (!real_swap) { jsb_log("eglSwapBuffers not found"); return; }
+                  void* vk = dlopen("libvulkan.so", RTLD_NOW | RTLD_NOLOAD);
+                  uintptr_t vkPresent = vk ? (uintptr_t)dlsym(vk, "vkQueuePresentKHR") : 0;
+
+                  int total = 0;
+                  bool diagDone = false;
+                  for (int attempt = 0; attempt < 150; attempt++) {
+                      int n = patchPointers((uintptr_t)real_swap, (uintptr_t)hk_swap);
+                      if (real_swap_damage) n += patchPointers((uintptr_t)real_swap_damage, (uintptr_t)hk_swap_damage);
+                      if (real_getproc) n += patchPointers((uintptr_t)real_getproc, (uintptr_t)hk_getproc);
+                      if (n) { total += n; jsb_log("patched %d pointer(s) (total %d) in libminecraftpe.so", n, total); }
+                      if (!diagDone && attempt >= 3) {
+                          diagDone = true;
+                          int v = patchPointers(vkPresent, 0);
+                          jsb_log("diagnostic: GLES hook pointers=%d, vkQueuePresentKHR refs=%d (libvulkan %s)", total, v, vk ? "loaded" : "not loaded");
+                          if (total == 0) jsb_log("no eglSwapBuffers refs found yet: game may be using Vulkan or loads EGL late; will keep retrying");
+                      }
+                      std::this_thread::sleep_for(std::chrono::seconds(1));
+                  }
+              }).detach();
+          }
+          JSB_EOF
+          cat > _jsb/src/main.cpp <<'JSB_EOF'
+          #include "hook.h"
+          #include "log.h"
+          #include "renderer.h"
+          #include <dlfcn.h>
+          #include <string>
+
+          static void anchor() {}
+
+          static std::string selfDir() {
+              Dl_info info;
+              if (dladdr((void*)&anchor, &info) && info.dli_fname) {
+                  std::string p = info.dli_fname;
+                  size_t s = p.rfind('/');
+                  if (s != std::string::npos) return p.substr(0, s);
+              }
+              return ".";
+          }
+
+          __attribute__((constructor)) static void jsb_init() {
+              std::string dir = selfDir();
+              jsb_set_log_path(dir + "/javashaderbridge.log");
+              jsb_log("Java Shader Bridge 0.1.0 loaded from %s", dir.c_str());
+              renderer().setModDir(dir);
+              jsb_start_hooking();
+          }
+          JSB_EOF
+          cat > _jsb/CMakeLists.txt <<'JSB_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(javashaderbridge LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 17)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+          add_library(javashaderbridge SHARED
+              src/main.cpp
+              src/hook.cpp
+              src/renderer.cpp
+              src/glsl_translate.cpp
+              src/shaderpack.cpp
+              src/log.cpp)
+          target_include_directories(javashaderbridge PRIVATE src)
+          target_compile_options(javashaderbridge PRIVATE -Wall -Wextra -Wno-unused-parameter)
+          target_link_libraries(javashaderbridge PRIVATE log EGL GLESv3 dl)
+          JSB_EOF
+      - name: Write project sources (part 3 of 3, demo pack and tests)
+        run: |
+          cat > _jsb/package/manifest.json <<'JSB_EOF'
+          {
+              "name": "javashaderbridge",
+              "entry": "libjavashaderbridge.so",
+              "version": "0.1.0",
+              "type": "native",
+              "platform": "client"
+          }
+          JSB_EOF
+          cat > _jsb/package/shaderpacks/demo/shaders/composite.vsh <<'JSB_EOF'
+          #version 120
+          varying vec2 texcoord;
+          void main() {
+              gl_Position = ftransform();
+              texcoord = gl_MultiTexCoord0.xy;
+          }
+          JSB_EOF
+          cat > _jsb/package/shaderpacks/demo/shaders/composite.fsh <<'JSB_EOF'
+          #version 120
+          /* DRAWBUFFERS:0 */
+          uniform sampler2D colortex0;
+          uniform float viewWidth;
+          uniform float viewHeight;
+          varying vec2 texcoord;
+
+          // Cheap bloom: two rings of 8 taps (16 samples total), friendly to a Helio G35.
+          void main() {
+              vec2 px = vec2(1.0 / viewWidth, 1.0 / viewHeight);
+              vec3 base = texture2D(colortex0, texcoord).rgb;
+              vec3 glow = vec3(0.0);
+              for (int i = 0; i < 8; i++) {
+                  float a = float(i) * 0.785398;
+                  vec2 o = vec2(cos(a), sin(a));
+                  glow += max(texture2D(colortex0, texcoord + o * px * 4.0).rgb - 0.7, 0.0);
+                  glow += max(texture2D(colortex0, texcoord + o * px * 9.0).rgb - 0.7, 0.0);
+              }
+              glow /= 16.0;
+              gl_FragData[0] = vec4(base + glow * 1.2, 1.0);
+          }
+          JSB_EOF
+          cat > _jsb/package/shaderpacks/demo/shaders/final.vsh <<'JSB_EOF'
+          #version 120
+          varying vec2 texcoord;
+          void main() {
+              gl_Position = ftransform();
+              texcoord = gl_MultiTexCoord0.xy;
+          }
+          JSB_EOF
+          cat > _jsb/package/shaderpacks/demo/shaders/final.fsh <<'JSB_EOF'
+          #version 120
+          uniform sampler2D colortex0;
+          varying vec2 texcoord;
+
+          vec3 tonemap(vec3 x) {
+              const float a = 2.51;
+              const float b = 0.03;
+              const float c = 2.43;
+              const float d = 0.59;
+              const float e = 0.14;
+              return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+          }
+
+          void main() {
+              vec3 c = texture2D(colortex0, texcoord).rgb;
+              c = tonemap(c * 1.1);
+              float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+              c = mix(vec3(l), c, 1.15);
+              vec2 d = texcoord - 0.5;
+              c *= 1.0 - dot(d, d) * 0.9;
+              gl_FragData[0] = vec4(c, 1.0);
+          }
+          JSB_EOF
+          cat > _jsb/tests/test_translate.cpp <<'JSB_EOF'
+          // Host-side test: load a shader pack, translate every program, write ES sources for glslang validation.
+          #include "../src/glsl_translate.h"
+          #include "../src/shaderpack.h"
+          #include <cstdio>
+          #include <fstream>
+          #include <string>
+          #include <sys/stat.h>
+
+          static int fails = 0;
+          static void check(bool ok, const std::string& what) { if (!ok) { fprintf(stderr, "FAIL: %s\n", what.c_str()); fails++; } }
+          static void dump(const std::string& p, const std::string& s) { std::ofstream(p) << s; }
+
+          static void run(const std::string& outDir, const ProgramSource& p) {
+              TranslateResult v = translateToEs(p.vsh, ShaderStage::Vertex);
+              TranslateResult f = translateToEs(p.fsh, ShaderStage::Fragment);
+              dump(outDir + "/" + p.name + ".vert", v.source);
+              dump(outDir + "/" + p.name + ".frag", f.source);
+              for (const char* bad : {"texture2D", "gl_FragData", "gl_Vertex", "gl_MultiTexCoord", "ftransform", "varying", "gl_Color"}) {
+                  check(v.source.find(bad) == std::string::npos, p.name + ".vert still has " + bad);
+                  check(f.source.find(bad) == std::string::npos, p.name + ".frag still has " + bad);
+              }
+              check(v.source.rfind("#version 300 es", 0) == 0, p.name + " vert version line");
+              check(f.source.rfind("#version 300 es", 0) == 0, p.name + " frag version line");
+              check(!f.drawBuffers.empty(), p.name + " drawBuffers");
+          }
+
+          int main(int argc, char** argv) {
+              if (argc < 3) { fprintf(stderr, "usage: %s <packDir> <outDir>\n", argv[0]); return 2; }
+              mkdir(argv[2], 0755);
+              ShaderPack pack; std::string err;
+              if (!loadPack(argv[1], pack, err)) { fprintf(stderr, "loadPack: %s\n", err.c_str()); return 1; }
+              printf("pack '%s': %zu composite pass(es), final=%d, buffers=%d\n", pack.name.c_str(), pack.composites.size(), pack.hasFinal, pack.bufferCount);
+              for (auto& c : pack.composites) run(argv[2], c);
+              if (pack.hasFinal) run(argv[2], pack.finalPass);
+
+              auto db = parseDrawBuffers("/* DRAWBUFFERS:012 */");
+              check(db.size() == 3 && db[2] == 2, "DRAWBUFFERS parse");
+              auto rt = parseDrawBuffers("/* RENDERTARGETS: 0,4,10 */");
+              check(rt.size() == 3 && rt[1] == 4 && rt[2] == 10, "RENDERTARGETS parse");
+              auto t = translateToEs("#version 120\nvarying vec2 uv;\nvoid main(){ gl_TexCoord[0]=gl_MultiTexCoord0; uv=gl_Vertex.xy; gl_Position=ftransform(); }", ShaderStage::Vertex);
+              check(t.source.find("out vec4 jsb_TexCoord0;") != std::string::npos, "gl_TexCoord decl");
+              check(t.source.find("out vec2 uv;") != std::string::npos, "varying->out");
+
+              if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
+              printf("all host checks passed\n");
+              return 0;
+          }
+          JSB_EOF
+          cat > _jsb/tests/run_host_tests.sh <<'JSB_EOF'
+          #!/usr/bin/env bash
+          # Builds the portable translator + pack loader on the host, translates the demo pack,
+          # and (if glslangValidator is installed) validates every output as GLSL ES 3.00.
+          set -euo pipefail
+          cd "$(dirname "$0")/.."
+          OUT=build-host/translated
+          mkdir -p build-host
+          g++ -std=c++17 -O1 -Wall -Wextra -o build-host/test_translate tests/test_translate.cpp src/glsl_translate.cpp src/shaderpack.cpp
+          ./build-host/test_translate package/shaderpacks/demo "$OUT"
+          if command -v glslangValidator >/dev/null; then
+            for f in "$OUT"/*.vert; do echo "validate $f"; glslangValidator -S vert "$f"; done
+            for f in "$OUT"/*.frag; do echo "validate $f"; glslangValidator -S frag "$f"; done
+          else
+            echo "glslangValidator not installed; skipping GLSL ES validation"
           fi
-          [ -d "$NDK" ] || { echo "Android NDK not found on this runner"; exit 1; }
-          echo "NDK: $NDK"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CC="$BIN/armv7a-linux-androideabi21-clang"
-          "$CC" --version | head -n 1
-          if [ -x "$BIN/llvm-nm" ]; then NM="$BIN/llvm-nm"; else NM=nm; fi
-          FLAGS="-shared -fPIC -O2 -Wall -Wextra -std=gnu11 -fvisibility=hidden -Wl,--build-id -Wl,-z,noexecstack -s"
-          "$CC" $FLAGS -DFB_OFF     -o out/libfpsboost_off.so     mod/fpsboost.c
-          "$CC" $FLAGS -DFB_EXP     -o out/libfpsboost.so         mod/fpsboost.c
-          "$CC" $FLAGS -DFB_MEASURE -o out/libfpsboost_measure.so mod/fpsboost.c -ldl
-          "$CC" $FLAGS -DFB_CULL    -o out/libfpsboost_cull.so    mod/fpsboost.c -ldl
-          "$CC" $FLAGS -DFB_CULL -DFB_FG -o out/libfpsboost_fg.so mod/fpsboost.c -ldl
-          ls -la out
+          JSB_EOF
 
-          for f in out/*.so; do
-            echo "=== $f"
-            readelf -h "$f" | grep -E "Class|Machine"
-            readelf -h "$f" | grep -q "ELF32" || { echo "not a 32-bit ELF"; exit 1; }
-            readelf -h "$f" | grep -q "ARM"   || { echo "not ARM"; exit 1; }
-            "$NM" -D --defined-only "$f"
-            for s in PLMod_Load PLMod_Enable PLMod_Disable PLMod_Unload; do
-              "$NM" -D --defined-only "$f" | grep -qw "$s" || { echo "missing export $s"; exit 1; }
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y g++ zip unzip glslang-tools libgles-dev libegl-dev
+
+      - name: Host tests (translator, pack loader, GLSL ES validation) and syntax check
+        run: |
+          cd _jsb
+          chmod +x tests/run_host_tests.sh
+          bash tests/run_host_tests.sh
+          for f in src/*.cpp; do g++ -std=c++17 -fsyntax-only -Wall -Wextra -Wno-unused-parameter -Isrc "$f"; done
+
+      - name: Locate Android NDK
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}}"
+          test -d "$NDK" || { echo "No NDK found on this runner"; exit 1; }
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "Using NDK at $NDK"
+
+      - name: Configure and build (armeabi-v7a, API 24)
+        run: |
+          cmake -S _jsb -B _jsb/build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build _jsb/build -j
+
+      - name: Verify it is a 32-bit ARM library
+        run: |
+          SO=_jsb/build/libjavashaderbridge.so
+          file "$SO"
+          file "$SO" | grep -q "ARM" || { echo "not an ARM binary"; exit 1; }
+          file "$SO" | grep -q "32-bit" || { echo "not 32-bit"; exit 1; }
+          readelf -d "$SO" | grep NEEDED
+
+      - name: Package (adds your shaderpacks/ folder)
+        run: |
+          OUT=dist/javashaderbridge
+          mkdir -p "$OUT/shaderpacks"
+          cp _jsb/build/libjavashaderbridge.so "$OUT/"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$OUT/libjavashaderbridge.so" || true
+          cp _jsb/package/manifest.json "$OUT/"
+          cp -r _jsb/package/shaderpacks/demo "$OUT/shaderpacks/"
+
+          FIRST=""
+          shopt -s nullglob
+          if [ -d shaderpacks ]; then
+            for d in shaderpacks/*/; do
+              name="$(basename "$d")"
+              if [ -d "$d/shaders" ]; then
+                cp -r "$d" "$OUT/shaderpacks/$name"
+                [ -z "$FIRST" ] && FIRST="$name"
+                echo "added pack folder: $name"
+              else
+                echo "::warning::shaderpacks/$name has no shaders/ folder, skipped"
+              fi
             done
-            sha256sum "$f"
-          done
-
-          # Guarantees, checked on the real binaries:
-          # the OFF build imports nothing that could do work,
-          if "$NM" -D --undefined-only out/libfpsboost_off.so | grep -E "pthread_create|fopen|sched_setaffinity|setpriority|opendir|dlsym|dlopen"; then
-            echo "OFF build is not empty"; exit 1
+            for z in shaderpacks/*.zip; do
+              name="$(basename "$z" .zip)"
+              tmp="$(mktemp -d)"
+              unzip -q "$z" -d "$tmp"
+              sdir="$(find "$tmp" -maxdepth 3 -type d -name shaders -not -path '*/__MACOSX/*' | awk '{print length($0) " " $0}' | sort -n | head -n1 | cut -d' ' -f2-)"
+              if [ -z "$sdir" ]; then
+                echo "::warning::$z contains no shaders/ folder, skipped"
+                continue
+              fi
+              mkdir -p "$OUT/shaderpacks/$name"
+              cp -r "$sdir" "$OUT/shaderpacks/$name/shaders"
+              [ -z "$FIRST" ] && FIRST="$name"
+              echo "added pack zip: $name"
+            done
           fi
-          # the MEASURE build cannot change affinity,
-          if "$NM" -D --undefined-only out/libfpsboost_measure.so | grep -q "sched_setaffinity"; then
-            echo "MEASURE build can change affinity"; exit 1
-          fi
-          # only the CULL and FG builds contain any hook code,
-          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_measure.so; do
-            if grep -aq "pl_hook" "$f"; then echo "$f contains hook code"; exit 1; fi
-          done
-          grep -aq "pl_hook" out/libfpsboost_cull.so || { echo "CULL build has no hook code"; exit 1; }
-          grep -aq "pl_hook" out/libfpsboost_fg.so || { echo "FG build has no hook code"; exit 1; }
-          # only the FG build touches the graphics (EGL),
-          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_measure.so out/libfpsboost_cull.so; do
-            if grep -aq "eglSwapBuffers" "$f"; then echo "$f contains graphics code"; exit 1; fi
-          done
-          grep -aq "eglSwapBuffers" out/libfpsboost_fg.so || { echo "FG build has no graphics code"; exit 1; }
-          # and only the MEASURE build uses signals / timers (the profiler).
-          for f in out/libfpsboost_off.so out/libfpsboost.so out/libfpsboost_cull.so out/libfpsboost_fg.so; do
-            if "$NM" -D --undefined-only "$f" | grep -E "setitimer|sigaction"; then echo "$f uses signals"; exit 1; fi
-          done
-          "$NM" -D --undefined-only out/libfpsboost_measure.so | grep -q "setitimer" || { echo "MEASURE build has no profiler timer"; exit 1; }
-          echo "checks passed"
 
-      - name: Upload mods
-        uses: actions/upload-artifact@v4
+          PACK="${DEFAULT_PACK:-${FIRST:-demo}}"
+          PACK="${PACK%.zip}"
+          if [ ! -d "$OUT/shaderpacks/$PACK/shaders" ]; then
+            echo "::warning::default pack '$PACK' not found, falling back to demo"
+            PACK=demo
+          fi
+          echo "default pack: $PACK"
+
+          cat > "$OUT/config.txt" <<CFG_EOF
+          # Java Shader Bridge config (re-read automatically about every 2 seconds, no restart needed)
+          enabled=1
+          # folder name inside shaderpacks/ (that folder must contain shaders/)
+          pack=$PACK
+          # 1.0 = full resolution post-process buffers, 0.5 = half (faster on weak GPUs)
+          scale=1.0
+          CFG_EOF
+
+          cat > "$OUT/README.txt" <<README_EOF
+          Java Shader Bridge v0.1 (armeabi-v7a)
+
+          INSTALL: put the whole "javashaderbridge" folder where LeviLauncher loads native mods.
+          LOG:     javashaderbridge.log appears in that folder after the game starts. Send it if something is wrong.
+
+          ADD A JAVA SHADER ON THE PHONE:
+            1. Extract the shader .zip with any file manager.
+            2. Copy the folder so that this path exists:  javashaderbridge/shaderpacks/MyPack/shaders/
+               (the "shaders" folder must be directly inside MyPack; remove extra wrapper folders)
+            3. Open config.txt and set:  pack=MyPack
+            4. The change is picked up in about 2 seconds, or restart the game.
+
+          Translated shaders are written to the "translated" folder and compile errors go to the log.
+          README_EOF
+
+          (cd dist && zip -r ../javashaderbridge-armv7.zip javashaderbridge)
+          ls -lh javashaderbridge-armv7.zip
+
+      - uses: actions/upload-artifact@v4
         with:
-          name: fpsboost-1.5
-          path: out/*.so
-          if-no-files-found: error
+          name: javashaderbridge-armv7
+          path: javashaderbridge-armv7.zip
