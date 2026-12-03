@@ -1,0 +1,817 @@
+name: Nocturne Sky ARMv7 Build 1
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/nocturne-sky-build-1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Checkout the ARMv7 LeviLauncher SDK source
+        uses: actions/checkout@v4
+        with:
+          repository: mynameisgoodlen/LeviDroid-Modder
+          ref: dev
+          path: launcher-sdk
+          submodules: false
+
+      - name: Initialize only the 32-bit Preloader SDK submodule
+        run: |
+          set -euo pipefail
+          git -C launcher-sdk submodule update --init --depth 1 app/src/main/cpp/preloader
+          test -f launcher-sdk/app/src/main/cpp/preloader/include/pl/Mod.hpp
+          test -f launcher-sdk/app/src/main/cpp/preloader/include/pl/ModMenu.hpp
+          test -f launcher-sdk/app/src/main/cpp/preloader/include/pl/memory/Hook.hpp
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zip binutils
+
+      - name: Install Android NDK r28c
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Generate Nocturne Sky native mod source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p nocturne-sky/src dist/nocturne_sky
+          cat > nocturne-sky/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(nocturne_sky LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Nocturne Sky must be cross-compiled with the Android NDK")
+          endif()
+
+          if(NOT DEFINED PRELOADER_ROOT OR NOT EXISTS "${PRELOADER_ROOT}/include/pl/Mod.hpp")
+              message(FATAL_ERROR "PRELOADER_ROOT must point to the ARMv7 Preloader SDK")
+          endif()
+
+          add_subdirectory("${PRELOADER_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+
+          find_library(EGL_LIB EGL REQUIRED)
+          find_library(GLESV2_LIB GLESv2 REQUIRED)
+          find_library(LOG_LIB log REQUIRED)
+
+          add_library(nocturne_sky SHARED src/nocturne_sky.cpp)
+          target_include_directories(nocturne_sky PRIVATE "${PRELOADER_ROOT}/include")
+          target_compile_options(nocturne_sky PRIVATE
+              -O2 -Wall -Wextra -Wpedantic
+              -fvisibility=hidden -fvisibility-inlines-hidden)
+          target_link_options(nocturne_sky PRIVATE -Wl,-z,max-page-size=16384)
+          target_link_libraries(nocturne_sky PRIVATE
+              preloader ${EGL_LIB} ${GLESV2_LIB} ${LOG_LIB} ${CMAKE_DL_LIBS})
+          set_target_properties(nocturne_sky PROPERTIES
+              OUTPUT_NAME nocturne_sky
+              CXX_VISIBILITY_PRESET hidden
+              VISIBILITY_INLINES_HIDDEN YES)
+          EOF
+          cat > nocturne-sky/manifest.json <<'EOF'
+          {
+            "type": "preload-native",
+            "name": "Nocturne Sky",
+            "author": "Nocturne Sky Project",
+            "version": "1.0.0",
+            "entry": "libnocturne_sky.so",
+            "minecraft_versions": ["1.26.*"],
+            "overwrite_files": [],
+            "overwrite_folders": []
+          }
+          EOF
+          cat > nocturne-sky/src/nocturne_sky.cpp <<'EOF'
+          #include <GLES2/gl2.h>
+          #include <EGL/egl.h>
+          #include <EGL/eglext.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+
+          #include <algorithm>
+          #include <array>
+          #include <atomic>
+          #include <chrono>
+          #include <cstddef>
+          #include <cstdint>
+          #include <cstdlib>
+          #include <string>
+          #include <string_view>
+
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          namespace {
+
+          constexpr char kLogTag[] = "NocturneSky";
+          constexpr char kModuleId[] = "nocturne_sky.settings";
+          constexpr int kPaletteCount = 9;
+          constexpr GLsizei kStarCount = 760;
+
+          struct Palette {
+              GLfloat horizon[3];
+              GLfloat middle[3];
+              GLfloat zenith[3];
+              GLfloat glow[3];
+          };
+
+          constexpr std::array<Palette, kPaletteCount> kPalettes{{
+              {{0.035f, 0.075f, 0.205f}, {0.018f, 0.040f, 0.125f}, {0.004f, 0.010f, 0.045f}, {0.120f, 0.170f, 0.390f}},
+              {{0.205f, 0.085f, 0.275f}, {0.075f, 0.030f, 0.175f}, {0.012f, 0.006f, 0.047f}, {0.390f, 0.125f, 0.370f}},
+              {{0.030f, 0.145f, 0.175f}, {0.012f, 0.060f, 0.105f}, {0.003f, 0.012f, 0.034f}, {0.055f, 0.290f, 0.285f}},
+              {{0.080f, 0.160f, 0.360f}, {0.025f, 0.065f, 0.215f}, {0.003f, 0.010f, 0.052f}, {0.170f, 0.310f, 0.680f}},
+              {{0.245f, 0.090f, 0.205f}, {0.095f, 0.035f, 0.145f}, {0.018f, 0.007f, 0.043f}, {0.455f, 0.155f, 0.305f}},
+              {{0.035f, 0.160f, 0.115f}, {0.012f, 0.070f, 0.070f}, {0.002f, 0.014f, 0.028f}, {0.070f, 0.345f, 0.220f}},
+              {{0.165f, 0.070f, 0.285f}, {0.062f, 0.022f, 0.170f}, {0.010f, 0.004f, 0.050f}, {0.365f, 0.135f, 0.590f}},
+              {{0.135f, 0.245f, 0.355f}, {0.030f, 0.090f, 0.165f}, {0.004f, 0.014f, 0.040f}, {0.265f, 0.435f, 0.690f}},
+              {{0.270f, 0.125f, 0.050f}, {0.095f, 0.040f, 0.085f}, {0.010f, 0.005f, 0.033f}, {0.580f, 0.225f, 0.075f}}
+          }};
+
+          struct StarVertex {
+              GLfloat x;
+              GLfloat y;
+              GLfloat size;
+              GLfloat brightness;
+              GLfloat phase;
+              GLfloat warmth;
+          };
+
+          using GlClearFn = void (GL_APIENTRY *)(GLbitfield);
+          using GlDrawArraysFn = void (GL_APIENTRY *)(GLenum, GLint, GLsizei);
+          using GlDrawElementsFn = void (GL_APIENTRY *)(GLenum, GLsizei, GLenum, const void *);
+          using EglSwapBuffersFn = EGLBoolean (EGLAPIENTRY *)(EGLDisplay, EGLSurface);
+
+          std::atomic<bool> g_effectEnabled{true};
+          std::atomic<bool> g_starsEnabled{true};
+          std::atomic<int> g_paletteIndex{0};
+          std::atomic<bool> g_pendingSkyDraw{false};
+          std::atomic<bool> g_drewSkyThisFrame{false};
+          std::atomic<GLint> g_pendingFramebuffer{0};
+          thread_local bool g_insideSkyDraw = false;
+
+          void *g_glesHandle = nullptr;
+          void *g_eglHandle = nullptr;
+          GlClearFn g_originalGlClear = nullptr;
+          GlDrawArraysFn g_originalGlDrawArrays = nullptr;
+          GlDrawElementsFn g_originalGlDrawElements = nullptr;
+          EglSwapBuffersFn g_originalEglSwapBuffers = nullptr;
+
+          GLuint g_gradientProgram = 0;
+          GLuint g_starProgram = 0;
+          GLuint g_gradientVbo = 0;
+          GLuint g_starVbo = 0;
+          EGLContext g_lastContext = EGL_NO_CONTEXT;
+          GLint g_gradientPosition = -1;
+          GLint g_gradientHorizon = -1;
+          GLint g_gradientMiddle = -1;
+          GLint g_gradientZenith = -1;
+          GLint g_gradientGlow = -1;
+          GLint g_starPosition = -1;
+          GLint g_starSize = -1;
+          GLint g_starBrightness = -1;
+          GLint g_starPhase = -1;
+          GLint g_starWarmth = -1;
+          GLint g_starTime = -1;
+          GLint g_starPointScale = -1;
+
+          constexpr const char *kGradientVertexShader = R"GLSL(
+          attribute vec2 aPosition;
+          varying vec2 vUv;
+          void main() {
+              vUv = aPosition * 0.5 + 0.5;
+              gl_Position = vec4(aPosition, 1.0, 1.0);
+          }
+          )GLSL";
+
+          constexpr const char *kGradientFragmentShader = R"GLSL(
+          precision mediump float;
+          varying vec2 vUv;
+          uniform vec3 uHorizon;
+          uniform vec3 uMiddle;
+          uniform vec3 uZenith;
+          uniform vec3 uGlow;
+          void main() {
+              float y = clamp(vUv.y, 0.0, 1.0);
+              vec3 color = mix(uHorizon, uMiddle, smoothstep(0.02, 0.62, y));
+              color = mix(color, uZenith, smoothstep(0.34, 1.0, y));
+              float horizon = exp(-abs(y - 0.19) * 8.0);
+              float ribbon = 0.5 + 0.5 * sin(vUv.x * 10.0 + sin(y * 5.5 + 1.1));
+              float nebula = ribbon * smoothstep(0.16, 0.78, y) * 0.018;
+              color += uGlow * (horizon * 0.17 + nebula);
+              gl_FragColor = vec4(max(color, vec3(0.0)), 1.0);
+          }
+          )GLSL";
+
+          constexpr const char *kStarVertexShader = R"GLSL(
+          attribute vec2 aPosition;
+          attribute float aSize;
+          attribute float aBrightness;
+          attribute float aPhase;
+          attribute float aWarmth;
+          uniform float uTime;
+          uniform float uPointScale;
+          varying float vBrightness;
+          varying float vPhase;
+          varying float vWarmth;
+          varying float vY;
+          void main() {
+              gl_Position = vec4(aPosition * 2.0 - 1.0, 0.0, 1.0);
+              gl_PointSize = aSize * uPointScale;
+              vBrightness = aBrightness;
+              vPhase = aPhase;
+              vWarmth = aWarmth;
+              vY = aPosition.y;
+          }
+          )GLSL";
+
+          constexpr const char *kStarFragmentShader = R"GLSL(
+          precision mediump float;
+          uniform float uTime;
+          varying float vBrightness;
+          varying float vPhase;
+          varying float vWarmth;
+          varying float vY;
+          void main() {
+              vec2 p = gl_PointCoord - vec2(0.5);
+              float distanceFromCenter = length(p);
+              float core = 1.0 - smoothstep(0.075, 0.245, distanceFromCenter);
+              float halo = 1.0 - smoothstep(0.16, 0.50, distanceFromCenter);
+              float brightStar = step(0.88, vBrightness);
+              float rays = (exp(-abs(p.x) * 48.0) * exp(-abs(p.y) * 8.0)
+                          + exp(-abs(p.y) * 48.0) * exp(-abs(p.x) * 8.0))
+                          * brightStar * 0.12;
+              float twinkle = 0.82 + 0.18 * sin(uTime * (0.85 + vBrightness) + vPhase);
+              float horizonFade = smoothstep(0.09, 0.34, vY);
+              float alpha = (core * 0.88 + halo * 0.18 + rays) * vBrightness * twinkle * horizonFade;
+              if (alpha < 0.012) discard;
+              vec3 cool = vec3(0.70, 0.82, 1.0);
+              vec3 warm = vec3(1.0, 0.91, 0.77);
+              vec3 tint = mix(cool, warm, vWarmth);
+              gl_FragColor = vec4(tint, alpha);
+          }
+          )GLSL";
+
+          void logMessage(int priority, const char *message) {
+              __android_log_write(priority, kLogTag, message);
+          }
+
+          void *resolveSymbol(void *handle, const char *name) {
+              if (handle) {
+                  void *result = dlsym(handle, name);
+                  if (result) return result;
+              }
+              return nullptr;
+          }
+
+          void *resolveGlSymbol(const char *name) {
+              void *result = resolveSymbol(g_glesHandle, name);
+              if (result) return result;
+              auto getProc = reinterpret_cast<PFNEGLGETPROCADDRESSPROC>(resolveSymbol(g_eglHandle, "eglGetProcAddress"));
+              return getProc ? reinterpret_cast<void *>(getProc(name)) : nullptr;
+          }
+
+          GLuint compileShader(GLenum type, const char *source) {
+              GLuint shader = glCreateShader(type);
+              if (!shader) return 0;
+              const GLchar *sourcePointer = source;
+              glShaderSource(shader, 1, &sourcePointer, nullptr);
+              glCompileShader(shader);
+              GLint compiled = GL_FALSE;
+              glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+              if (compiled != GL_TRUE) {
+                  GLchar info[640]{};
+                  glGetShaderInfoLog(shader, static_cast<GLsizei>(sizeof(info)), nullptr, info);
+                  __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Shader compile failed: %s", info);
+                  glDeleteShader(shader);
+                  return 0;
+              }
+              return shader;
+          }
+
+          GLuint linkProgram(const char *vertexSource, const char *fragmentSource,
+                             const char *const *attributeNames, GLint attributeCount) {
+              GLuint vertex = compileShader(GL_VERTEX_SHADER, vertexSource);
+              if (!vertex) return 0;
+              GLuint fragment = compileShader(GL_FRAGMENT_SHADER, fragmentSource);
+              if (!fragment) {
+                  glDeleteShader(vertex);
+                  return 0;
+              }
+              GLuint program = glCreateProgram();
+              if (!program) {
+                  glDeleteShader(vertex);
+                  glDeleteShader(fragment);
+                  return 0;
+              }
+              glAttachShader(program, vertex);
+              glAttachShader(program, fragment);
+              for (GLint i = 0; i < attributeCount; ++i) {
+                  glBindAttribLocation(program, static_cast<GLuint>(i), attributeNames[i]);
+              }
+              glLinkProgram(program);
+              GLint linked = GL_FALSE;
+              glGetProgramiv(program, GL_LINK_STATUS, &linked);
+              glDeleteShader(vertex);
+              glDeleteShader(fragment);
+              if (linked != GL_TRUE) {
+                  GLchar info[640]{};
+                  glGetProgramInfoLog(program, static_cast<GLsizei>(sizeof(info)), nullptr, info);
+                  __android_log_print(ANDROID_LOG_ERROR, kLogTag, "Program link failed: %s", info);
+                  glDeleteProgram(program);
+                  return 0;
+              }
+              return program;
+          }
+
+          uint32_t nextRandom(uint32_t &state) {
+              state ^= state << 13;
+              state ^= state >> 17;
+              state ^= state << 5;
+              return state;
+          }
+
+          GLfloat randomUnit(uint32_t &state) {
+              return static_cast<GLfloat>(nextRandom(state) & 0x00FFFFFFu) / 16777215.0f;
+          }
+
+          std::array<StarVertex, kStarCount> makeStars() {
+              std::array<StarVertex, kStarCount> stars{};
+              uint32_t state = 0x71A5C39Du;
+              for (GLsizei i = 0; i < kStarCount; ++i) {
+                  const GLfloat roll = randomUnit(state);
+                  GLfloat size = 1.0f + randomUnit(state) * 0.9f;
+                  GLfloat brightness = 0.30f + randomUnit(state) * 0.54f;
+                  if (roll > 0.982f) {
+                      size = 3.1f + randomUnit(state) * 1.7f;
+                      brightness = 0.88f + randomUnit(state) * 0.12f;
+                  } else if (roll > 0.82f) {
+                      size = 1.9f + randomUnit(state) * 1.1f;
+                      brightness = 0.58f + randomUnit(state) * 0.30f;
+                  }
+                  stars[static_cast<std::size_t>(i)] = StarVertex{
+                      randomUnit(state),
+                      0.15f + randomUnit(state) * 0.85f,
+                      size,
+                      brightness,
+                      randomUnit(state) * 6.2831853f,
+                      randomUnit(state)
+                  };
+              }
+              return stars;
+          }
+
+          void resetContextResourcesIfNeeded() {
+              EGLContext current = eglGetCurrentContext();
+              if (current == EGL_NO_CONTEXT) return;
+              if (current != g_lastContext) {
+                  g_lastContext = current;
+                  g_gradientProgram = 0;
+                  g_starProgram = 0;
+                  g_gradientVbo = 0;
+                  g_starVbo = 0;
+                  g_gradientPosition = -1;
+                  g_gradientHorizon = -1;
+                  g_gradientMiddle = -1;
+                  g_gradientZenith = -1;
+                  g_gradientGlow = -1;
+                  g_starPosition = -1;
+                  g_starSize = -1;
+                  g_starBrightness = -1;
+                  g_starPhase = -1;
+                  g_starWarmth = -1;
+                  g_starTime = -1;
+                  g_starPointScale = -1;
+              }
+          }
+
+          bool ensureResources() {
+              resetContextResourcesIfNeeded();
+              if (eglGetCurrentContext() == EGL_NO_CONTEXT) return false;
+
+              GLint oldArrayBuffer = 0;
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &oldArrayBuffer);
+
+              if (!g_gradientProgram) {
+                  const char *attributes[] = {"aPosition"};
+                  g_gradientProgram = linkProgram(kGradientVertexShader, kGradientFragmentShader, attributes, 1);
+                  if (!g_gradientProgram) {
+                      glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldArrayBuffer));
+                      return false;
+                  }
+                  g_gradientPosition = glGetAttribLocation(g_gradientProgram, "aPosition");
+                  g_gradientHorizon = glGetUniformLocation(g_gradientProgram, "uHorizon");
+                  g_gradientMiddle = glGetUniformLocation(g_gradientProgram, "uMiddle");
+                  g_gradientZenith = glGetUniformLocation(g_gradientProgram, "uZenith");
+                  g_gradientGlow = glGetUniformLocation(g_gradientProgram, "uGlow");
+              }
+
+              if (!g_starProgram) {
+                  const char *attributes[] = {"aPosition", "aSize", "aBrightness", "aPhase", "aWarmth"};
+                  g_starProgram = linkProgram(kStarVertexShader, kStarFragmentShader, attributes, 5);
+                  if (!g_starProgram) {
+                      glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldArrayBuffer));
+                      return false;
+                  }
+                  g_starPosition = glGetAttribLocation(g_starProgram, "aPosition");
+                  g_starSize = glGetAttribLocation(g_starProgram, "aSize");
+                  g_starBrightness = glGetAttribLocation(g_starProgram, "aBrightness");
+                  g_starPhase = glGetAttribLocation(g_starProgram, "aPhase");
+                  g_starWarmth = glGetAttribLocation(g_starProgram, "aWarmth");
+                  g_starTime = glGetUniformLocation(g_starProgram, "uTime");
+                  g_starPointScale = glGetUniformLocation(g_starProgram, "uPointScale");
+              }
+
+              if (!g_gradientVbo) {
+                  const GLfloat triangle[] = {-1.0f, -1.0f, 3.0f, -1.0f, -1.0f, 3.0f};
+                  glGenBuffers(1, &g_gradientVbo);
+                  glBindBuffer(GL_ARRAY_BUFFER, g_gradientVbo);
+                  glBufferData(GL_ARRAY_BUFFER, sizeof(triangle), triangle, GL_STATIC_DRAW);
+              }
+
+              if (!g_starVbo) {
+                  static const std::array<StarVertex, kStarCount> stars = makeStars();
+                  glGenBuffers(1, &g_starVbo);
+                  glBindBuffer(GL_ARRAY_BUFFER, g_starVbo);
+                  glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(sizeof(stars)), stars.data(), GL_STATIC_DRAW);
+              }
+
+              glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(oldArrayBuffer));
+              return g_gradientProgram != 0 && g_starProgram != 0 && g_gradientVbo != 0 && g_starVbo != 0;
+          }
+
+          struct SavedAttribState {
+              GLint enabled = 0;
+              GLint size = 4;
+              GLint type = GL_FLOAT;
+              GLint normalized = GL_FALSE;
+              GLint stride = 0;
+              GLint buffer = 0;
+              GLvoid *pointer = nullptr;
+          };
+
+          struct SavedGlState {
+              GLint program = 0;
+              GLint arrayBuffer = 0;
+              GLint blendSrcRgb = GL_ONE;
+              GLint blendDstRgb = GL_ZERO;
+              GLint blendSrcAlpha = GL_ONE;
+              GLint blendDstAlpha = GL_ZERO;
+              GLint blendEquationRgb = GL_FUNC_ADD;
+              GLint blendEquationAlpha = GL_FUNC_ADD;
+              GLboolean depthMask = GL_TRUE;
+              GLboolean colorMask[4] = {GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE};
+              GLboolean blend = GL_FALSE;
+              GLboolean depth = GL_FALSE;
+              GLboolean cull = GL_FALSE;
+              GLboolean scissor = GL_FALSE;
+              GLboolean stencil = GL_FALSE;
+              std::array<SavedAttribState, 5> attributes{};
+          };
+
+          void saveGlState(SavedGlState &state) {
+              glGetIntegerv(GL_CURRENT_PROGRAM, &state.program);
+              glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &state.arrayBuffer);
+              glGetIntegerv(GL_BLEND_SRC_RGB, &state.blendSrcRgb);
+              glGetIntegerv(GL_BLEND_DST_RGB, &state.blendDstRgb);
+              glGetIntegerv(GL_BLEND_SRC_ALPHA, &state.blendSrcAlpha);
+              glGetIntegerv(GL_BLEND_DST_ALPHA, &state.blendDstAlpha);
+              glGetIntegerv(GL_BLEND_EQUATION_RGB, &state.blendEquationRgb);
+              glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &state.blendEquationAlpha);
+              glGetBooleanv(GL_DEPTH_WRITEMASK, &state.depthMask);
+              glGetBooleanv(GL_COLOR_WRITEMASK, state.colorMask);
+              state.blend = glIsEnabled(GL_BLEND);
+              state.depth = glIsEnabled(GL_DEPTH_TEST);
+              state.cull = glIsEnabled(GL_CULL_FACE);
+              state.scissor = glIsEnabled(GL_SCISSOR_TEST);
+              state.stencil = glIsEnabled(GL_STENCIL_TEST);
+
+              for (GLuint i = 0; i < state.attributes.size(); ++i) {
+                  auto &attribute = state.attributes[i];
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &attribute.enabled);
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_SIZE, &attribute.size);
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_TYPE, &attribute.type);
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &attribute.normalized);
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &attribute.stride);
+                  glGetVertexAttribiv(i, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &attribute.buffer);
+                  glGetVertexAttribPointerv(i, GL_VERTEX_ATTRIB_ARRAY_POINTER, &attribute.pointer);
+              }
+          }
+
+          void restoreGlState(const SavedGlState &state) {
+              for (GLuint i = 0; i < state.attributes.size(); ++i) {
+                  const auto &attribute = state.attributes[i];
+                  glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(attribute.buffer));
+                  glVertexAttribPointer(i, attribute.size, static_cast<GLenum>(attribute.type),
+                                        static_cast<GLboolean>(attribute.normalized), attribute.stride,
+                                        attribute.pointer);
+                  if (attribute.enabled) glEnableVertexAttribArray(i);
+                  else glDisableVertexAttribArray(i);
+              }
+              glBindBuffer(GL_ARRAY_BUFFER, static_cast<GLuint>(state.arrayBuffer));
+              glUseProgram(static_cast<GLuint>(state.program));
+              glBlendEquationSeparate(static_cast<GLenum>(state.blendEquationRgb),
+                                      static_cast<GLenum>(state.blendEquationAlpha));
+              glBlendFuncSeparate(static_cast<GLenum>(state.blendSrcRgb),
+                                  static_cast<GLenum>(state.blendDstRgb),
+                                  static_cast<GLenum>(state.blendSrcAlpha),
+                                  static_cast<GLenum>(state.blendDstAlpha));
+              glDepthMask(state.depthMask);
+              glColorMask(state.colorMask[0], state.colorMask[1], state.colorMask[2], state.colorMask[3]);
+              if (state.blend) glEnable(GL_BLEND); else glDisable(GL_BLEND);
+              if (state.depth) glEnable(GL_DEPTH_TEST); else glDisable(GL_DEPTH_TEST);
+              if (state.cull) glEnable(GL_CULL_FACE); else glDisable(GL_CULL_FACE);
+              if (state.scissor) glEnable(GL_SCISSOR_TEST); else glDisable(GL_SCISSOR_TEST);
+              if (state.stencil) glEnable(GL_STENCIL_TEST); else glDisable(GL_STENCIL_TEST);
+          }
+
+          void renderCustomSky() {
+              if (!ensureResources()) return;
+
+              GLint viewport[4] = {0, 0, 0, 0};
+              glGetIntegerv(GL_VIEWPORT, viewport);
+              if (viewport[2] <= 0 || viewport[3] <= 0) return;
+
+              SavedGlState state;
+              saveGlState(state);
+
+              g_insideSkyDraw = true;
+              glDisable(GL_DEPTH_TEST);
+              glDisable(GL_CULL_FACE);
+              glDisable(GL_SCISSOR_TEST);
+              glDisable(GL_STENCIL_TEST);
+              glDepthMask(GL_FALSE);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+              glDisable(GL_BLEND);
+
+              int paletteIndex = g_paletteIndex.load(std::memory_order_relaxed);
+              paletteIndex = std::clamp(paletteIndex, 0, kPaletteCount - 1);
+              const Palette &palette = kPalettes[static_cast<std::size_t>(paletteIndex)];
+
+              glUseProgram(g_gradientProgram);
+              glBindBuffer(GL_ARRAY_BUFFER, g_gradientVbo);
+              glEnableVertexAttribArray(static_cast<GLuint>(g_gradientPosition));
+              glVertexAttribPointer(static_cast<GLuint>(g_gradientPosition), 2, GL_FLOAT, GL_FALSE,
+                                    2 * static_cast<GLsizei>(sizeof(GLfloat)), nullptr);
+              glUniform3fv(g_gradientHorizon, 1, palette.horizon);
+              glUniform3fv(g_gradientMiddle, 1, palette.middle);
+              glUniform3fv(g_gradientZenith, 1, palette.zenith);
+              glUniform3fv(g_gradientGlow, 1, palette.glow);
+              glDrawArrays(GL_TRIANGLES, 0, 3);
+
+              if (g_starsEnabled.load(std::memory_order_relaxed)) {
+                  const float elapsed = std::chrono::duration<float>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count();
+                  const GLfloat pointScale = std::clamp(static_cast<GLfloat>(viewport[3]) / 900.0f, 0.85f, 1.45f);
+                  glEnable(GL_BLEND);
+                  glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+                  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ONE, GL_ONE);
+                  glUseProgram(g_starProgram);
+                  glBindBuffer(GL_ARRAY_BUFFER, g_starVbo);
+                  const GLsizei stride = static_cast<GLsizei>(sizeof(StarVertex));
+                  glEnableVertexAttribArray(static_cast<GLuint>(g_starPosition));
+                  glVertexAttribPointer(static_cast<GLuint>(g_starPosition), 2, GL_FLOAT, GL_FALSE, stride,
+                                        reinterpret_cast<const void *>(offsetof(StarVertex, x)));
+                  glEnableVertexAttribArray(static_cast<GLuint>(g_starSize));
+                  glVertexAttribPointer(static_cast<GLuint>(g_starSize), 1, GL_FLOAT, GL_FALSE, stride,
+                                        reinterpret_cast<const void *>(offsetof(StarVertex, size)));
+                  glEnableVertexAttribArray(static_cast<GLuint>(g_starBrightness));
+                  glVertexAttribPointer(static_cast<GLuint>(g_starBrightness), 1, GL_FLOAT, GL_FALSE, stride,
+                                        reinterpret_cast<const void *>(offsetof(StarVertex, brightness)));
+                  glEnableVertexAttribArray(static_cast<GLuint>(g_starPhase));
+                  glVertexAttribPointer(static_cast<GLuint>(g_starPhase), 1, GL_FLOAT, GL_FALSE, stride,
+                                        reinterpret_cast<const void *>(offsetof(StarVertex, phase)));
+                  glEnableVertexAttribArray(static_cast<GLuint>(g_starWarmth));
+                  glVertexAttribPointer(static_cast<GLuint>(g_starWarmth), 1, GL_FLOAT, GL_FALSE, stride,
+                                        reinterpret_cast<const void *>(offsetof(StarVertex, warmth)));
+                  glUniform1f(g_starTime, elapsed);
+                  glUniform1f(g_starPointScale, pointScale);
+                  glDrawArrays(GL_POINTS, 0, kStarCount);
+              }
+
+              restoreGlState(state);
+              g_insideSkyDraw = false;
+          }
+
+          void injectSkyAfterFirstSceneDraw() {
+              if (!g_effectEnabled.load(std::memory_order_relaxed) || g_insideSkyDraw ||
+                  g_drewSkyThisFrame.load(std::memory_order_relaxed)) return;
+              if (!g_pendingSkyDraw.exchange(false, std::memory_order_acq_rel)) return;
+
+              GLint currentFramebuffer = 0;
+              glGetIntegerv(GL_FRAMEBUFFER_BINDING, &currentFramebuffer);
+              if (currentFramebuffer != g_pendingFramebuffer.load(std::memory_order_relaxed)) {
+                  g_pendingSkyDraw.store(true, std::memory_order_release);
+                  return;
+              }
+
+              g_drewSkyThisFrame.store(true, std::memory_order_relaxed);
+              renderCustomSky();
+          }
+
+          void GL_APIENTRY detourGlClear(GLbitfield mask) {
+              if (g_originalGlClear) g_originalGlClear(mask);
+              constexpr GLbitfield required = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT;
+              if (g_effectEnabled.load(std::memory_order_relaxed) &&
+                  (mask & required) == required &&
+                  !g_drewSkyThisFrame.load(std::memory_order_relaxed)) {
+                  GLint framebuffer = 0;
+                  glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
+                  g_pendingFramebuffer.store(framebuffer, std::memory_order_relaxed);
+                  g_pendingSkyDraw.store(true, std::memory_order_release);
+              }
+          }
+
+          void GL_APIENTRY detourGlDrawArrays(GLenum mode, GLint first, GLsizei count) {
+              if (g_originalGlDrawArrays) g_originalGlDrawArrays(mode, first, count);
+              injectSkyAfterFirstSceneDraw();
+          }
+
+          void GL_APIENTRY detourGlDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+              if (g_originalGlDrawElements) g_originalGlDrawElements(mode, count, type, indices);
+              injectSkyAfterFirstSceneDraw();
+          }
+
+          EGLBoolean EGLAPIENTRY detourEglSwapBuffers(EGLDisplay display, EGLSurface surface) {
+              const EGLBoolean result = g_originalEglSwapBuffers
+                  ? g_originalEglSwapBuffers(display, surface)
+                  : EGL_FALSE;
+              g_pendingSkyDraw.store(false, std::memory_order_relaxed);
+              g_drewSkyThisFrame.store(false, std::memory_order_relaxed);
+              return result;
+          }
+
+          class NocturneSkyMod {
+          public:
+              NocturneSkyMod() = default;
+
+              bool load(pl::mod::ModContext &context) {
+                  context.logger().info("Nocturne Sky loaded; ARMv7 GLES2 renderer module ready");
+                  return true;
+              }
+
+              bool enable(pl::mod::ModContext &context) {
+                  g_effectEnabled.store(true, std::memory_order_relaxed);
+                  const bool menuRegistered =
+                      pl::modmenu::ModuleBuilder(kModuleId, "Nocturne Sky")
+                          .modId(context.id())
+                          .description("Nine atmospheric night gradients with a softly twinkling starfield.")
+                          .defaultEnabled(true)
+                          .onToggle([](std::string_view moduleId, bool enabled) {
+                              if (moduleId == kModuleId) g_effectEnabled.store(enabled, std::memory_order_relaxed);
+                          })
+                          .config("palette", "Sky gradient", pl::modmenu::ConfigType::Radio,
+                                  "0", "Midnight Indigo,Violet Nebula,Aurora Teal,Royal Sapphire,Rose Dusk,Emerald Night,Cosmic Amethyst,Arctic Moonlight,Amber Horizon")
+                          .config("stars", "Starfield", pl::modmenu::ConfigType::Toggle, "true")
+                          .onConfigChanged([](std::string_view moduleId, std::string_view key, std::string_view value) {
+                              if (moduleId != kModuleId) return;
+                              const std::string safeValue(value);
+                              if (key == "palette") {
+                                  char *end = nullptr;
+                                  const long parsed = std::strtol(safeValue.c_str(), &end, 10);
+                                  if (end != safeValue.c_str() && parsed >= 0 && parsed < kPaletteCount) {
+                                      g_paletteIndex.store(static_cast<int>(parsed), std::memory_order_relaxed);
+                                  }
+                              } else if (key == "stars") {
+                                  const bool enabled = safeValue == "true" || safeValue == "1" || safeValue == "on";
+                                  g_starsEnabled.store(enabled, std::memory_order_relaxed);
+                              }
+                          })
+                          .registerModule();
+
+                  const bool hooksReady = installHooks();
+                  if (hooksReady) {
+                      context.logger().info("Nocturne Sky GLES hooks installed");
+                  } else {
+                      context.logger().warn("Nocturne Sky could not install every GLES hook; check logcat tag NocturneSky");
+                  }
+                  return menuRegistered;
+              }
+
+              bool disable(pl::mod::ModContext &context) {
+                  (void)context;
+                  g_effectEnabled.store(false, std::memory_order_relaxed);
+                  g_pendingSkyDraw.store(false, std::memory_order_relaxed);
+                  m_swapHook.reset();
+                  m_drawElementsHook.reset();
+                  m_drawArraysHook.reset();
+                  m_clearHook.reset();
+                  pl::modmenu::unregisterModule(kModuleId);
+                  return true;
+              }
+
+              bool unload(pl::mod::ModContext &context) {
+                  (void)context;
+                  return true;
+              }
+
+          private:
+              bool installHooks() {
+                  if (m_clearHook.installed() && m_drawArraysHook.installed() &&
+                      m_drawElementsHook.installed() && m_swapHook.installed()) return true;
+
+                  g_glesHandle = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+                  g_eglHandle = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+                  if (!g_glesHandle || !g_eglHandle) {
+                      logMessage(ANDROID_LOG_ERROR, "Could not open libGLESv2.so or libEGL.so");
+                      return false;
+                  }
+
+                  void *clearTarget = resolveGlSymbol("glClear");
+                  void *drawArraysTarget = resolveGlSymbol("glDrawArrays");
+                  void *drawElementsTarget = resolveGlSymbol("glDrawElements");
+                  void *swapTarget = resolveSymbol(g_eglHandle, "eglSwapBuffers");
+
+                  if (!clearTarget || !drawArraysTarget || !drawElementsTarget || !swapTarget) {
+                      logMessage(ANDROID_LOG_ERROR, "One or more GLES/EGL entry points could not be resolved");
+                      return false;
+                  }
+
+                  m_clearHook = pl::memory::HookHandle(
+                      clearTarget, reinterpret_cast<pl::memory::FuncPtr>(&detourGlClear),
+                      reinterpret_cast<pl::memory::FuncPtr *>(&g_originalGlClear));
+                  m_drawArraysHook = pl::memory::HookHandle(
+                      drawArraysTarget, reinterpret_cast<pl::memory::FuncPtr>(&detourGlDrawArrays),
+                      reinterpret_cast<pl::memory::FuncPtr *>(&g_originalGlDrawArrays));
+                  m_drawElementsHook = pl::memory::HookHandle(
+                      drawElementsTarget, reinterpret_cast<pl::memory::FuncPtr>(&detourGlDrawElements),
+                      reinterpret_cast<pl::memory::FuncPtr *>(&g_originalGlDrawElements));
+                  m_swapHook = pl::memory::HookHandle(
+                      swapTarget, reinterpret_cast<pl::memory::FuncPtr>(&detourEglSwapBuffers),
+                      reinterpret_cast<pl::memory::FuncPtr *>(&g_originalEglSwapBuffers));
+
+                  if (!m_clearHook.installed() || !m_drawArraysHook.installed() ||
+                      !m_drawElementsHook.installed() || !m_swapHook.installed()) {
+                      m_swapHook.reset();
+                      m_drawElementsHook.reset();
+                      m_drawArraysHook.reset();
+                      m_clearHook.reset();
+                      logMessage(ANDROID_LOG_ERROR, "A GLES/EGL detour failed; all partial hooks were rolled back");
+                      return false;
+                  }
+                  return true;
+              }
+
+              pl::memory::HookHandle m_clearHook;
+              pl::memory::HookHandle m_drawArraysHook;
+              pl::memory::HookHandle m_drawElementsHook;
+              pl::memory::HookHandle m_swapHook;
+          };
+
+          NocturneSkyMod g_mod;
+
+          }
+
+          PL_REGISTER_MOD(NocturneSkyMod, g_mod)
+          EOF
+
+      - name: Build 32-bit ARMv7 library
+        run: |
+          set -euo pipefail
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          test -n "$NDK_ROOT"
+          cmake -S nocturne-sky -B build-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-28 \
+            -DANDROID_STL=c++_shared \
+            -DPRELOADER_ROOT="$GITHUB_WORKSPACE/launcher-sdk/app/src/main/cpp/preloader" \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-armv7 --parallel 2
+          SO_PATH="$(find build-armv7 -type f -name 'libnocturne_sky.so' -print -quit)"
+          test -n "$SO_PATH"
+          mkdir -p dist/nocturne_sky
+          cp "$SO_PATH" dist/nocturne_sky/libnocturne_sky.so
+          cp nocturne-sky/manifest.json dist/nocturne_sky/manifest.json
+          cp "$SO_PATH" dist/libnocturne_sky.so
+          readelf -h dist/libnocturne_sky.so | tee dist/elf-header.txt
+          grep -q 'ELF32' dist/elf-header.txt
+          grep -q 'ARM' dist/elf-header.txt
+          (cd dist && zip -qr NocturneSky-1.0.0-armeabi-v7a.levipack nocturne_sky)
+          sha256sum dist/libnocturne_sky.so dist/NocturneSky-1.0.0-armeabi-v7a.levipack > dist/SHA256SUMS.txt
+
+      - name: Upload ARMv7 mod artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Nocturne-Sky-ARMv7
+          if-no-files-found: error
+          path: |
+            dist/libnocturne_sky.so
+            dist/NocturneSky-1.0.0-armeabi-v7a.levipack
+            dist/elf-header.txt
+            dist/SHA256SUMS.txt
