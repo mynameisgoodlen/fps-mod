@@ -1,0 +1,1206 @@
+name: WebScreen ARMv7 Build (7)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      # This repository only needs to contain this workflow file.
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # v4 does not request the retired SDK package named "tools".
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 ndk;28.2.13676358'
+          accept-android-sdk-licenses: true
+
+      - name: Install CMake and Ninja
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user 'cmake==3.31.6' ninja
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch exact LeviDroid-Modder Preloader ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # IMPORTANT: this must match the Preloader ABI embedded in the user's
+          # LeviDroid-Modder launcher. Upstream 0.2.2 is NOT ABI-compatible:
+          # its ModuleInfo lacks onKeybind and ButtonInfo lacks activeIconData.
+          git clone https://github.com/mynameisgoodlen/preloader-android-32bit.git preloader-android
+          git -C preloader-android fetch --depth 1 origin 492de78cb0ed2c71074ba12bd41cf60862388e6c
+          git -C preloader-android checkout --detach FETCH_HEAD
+          test "$(git -C preloader-android rev-parse HEAD)" = "492de78cb0ed2c71074ba12bd41cf60862388e6c"
+          grep -Fq 'onKeybind' preloader-android/include/pl/ModMenu.hpp
+          grep -Fq 'activeIconData' preloader-android/include/pl/ModMenu.hpp
+          grep -Fq 'entry.on_keybind = info.onKeybind' preloader-android/src/pl/runtime/ModMenuBridge.cpp
+          grep -Fq 'entry.active_icon_data = info.activeIconData' preloader-android/src/pl/runtime/ModMenuBridge.cpp
+          echo 'Verified exact LeviDroid-Modder Preloader ABI: 492de78cb0ed2c71074ba12bd41cf60862388e6c' 
+
+      - name: Confirm launcher and mod use the same Preloader ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C preloader-android rev-parse HEAD)" = "492de78cb0ed2c71074ba12bd41cf60862388e6c"
+          grep -Fq 'std::function<void(std::string_view moduleId, std::string_view key,' preloader-android/include/pl/ModMenu.hpp
+          grep -Fq 'onKeybind' preloader-android/include/pl/ModMenu.hpp
+          grep -Fq 'activeIconData' preloader-android/include/pl/ModMenu.hpp
+          echo 'Preloader ABI guard passed; building the mod against the exact launcher submodule revision.'
+
+      - name: Generate the complete WebScreen mod source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src java/src/main/java/org/levi/webscreen resources build dist
+          cat > 'CMakeLists.txt' <<'WEBSCREEN_CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
+              set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+          endif()
+          project(webscreen_armv7 LANGUAGES CXX)
+          
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Build with the Android NDK toolchain")
+          endif()
+          if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+              message(FATAL_ERROR "This workflow builds armeabi-v7a only")
+          endif()
+          
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+          
+          set(PRELOADER_ANDROID_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/preloader-android" CACHE PATH "Preloader SDK")
+          if(NOT EXISTS "${PRELOADER_ANDROID_ROOT}/CMakeLists.txt")
+              message(FATAL_ERROR "Preloader SDK not found: ${PRELOADER_ANDROID_ROOT}")
+          endif()
+          add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_CURRENT_BINARY_DIR}/preloader-android")
+          
+          add_library(webscreen SHARED
+              src/main.cpp
+              src/WebScreenMod.cpp
+              src/BrowserBridge.cpp
+          )
+          set_target_properties(webscreen PROPERTIES OUTPUT_NAME "webscreen")
+          target_include_directories(webscreen PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
+          target_compile_options(webscreen PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+          target_link_options(webscreen PRIVATE "-Wl,-z,max-page-size=16384")
+          find_library(log-lib log REQUIRED)
+          target_link_libraries(webscreen PRIVATE preloader ${log-lib})
+          
+          if(NOT CMAKE_STRIP)
+              message(FATAL_ERROR "Android NDK CMAKE_STRIP is unavailable")
+          endif()
+          add_custom_command(TARGET webscreen POST_BUILD
+              COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:webscreen>"
+              COMMENT "Strip ARMv7 WebScreen native library"
+              VERBATIM
+          )
+          
+          set(MOD_VERSION "1.0.23-armv7.7")
+          configure_file(manifest.json.in "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" @ONLY)
+          set(PACKAGE_ROOT "${CMAKE_CURRENT_BINARY_DIR}/package-flat")
+          set(PACKAGE_FILE "${CMAKE_CURRENT_BINARY_DIR}/webscreen-${MOD_VERSION}-armeabi-v7a.levipack")
+          add_custom_target(webscreen_package
+              COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PACKAGE_ROOT}"
+              COMMAND "${CMAKE_COMMAND}" -E make_directory "${PACKAGE_ROOT}/resources"
+              COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:webscreen>" "${PACKAGE_ROOT}/webscreen.so"
+              COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_BINARY_DIR}/manifest.json" "${PACKAGE_ROOT}/manifest.json"
+              COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/resources/browser.dex" "${PACKAGE_ROOT}/resources/browser.dex"
+              COMMAND "${CMAKE_COMMAND}" -E chdir "${PACKAGE_ROOT}" "${CMAKE_COMMAND}" -E tar "cf" "${PACKAGE_FILE}" --format=zip manifest.json webscreen.so resources
+              DEPENDS webscreen
+              COMMENT "Package flat WebScreen ARMv7 .levipack"
+              VERBATIM
+          )
+          WEBSCREEN_CMAKE
+          cat > 'manifest.json.in' <<'WEBSCREEN_MANIFEST'
+          {
+            "type": "preload-native",
+            "name": "webscreen",
+            "author": "Community ARMv7 reimplementation",
+            "version": "@MOD_VERSION@",
+            "entry": "webscreen.so",
+            "minecraft_versions": ["1.26.*"]
+          }
+          WEBSCREEN_MANIFEST
+          cat > 'src/BrowserBridge.h' <<'WEBSCREEN_BROWSER_BRIDGE_H'
+          #pragma once
+          
+          #include <jni.h>
+          #include <atomic>
+          #include <mutex>
+          #include <string>
+          
+          class BrowserBridge {
+          public:
+              bool initialize(JavaVM* vm, const std::string& dexPath,
+                              const std::string& optimizedDirectory,
+                                std::string* failureReason = nullptr);
+              void setLauncherButtonEnabled(bool enabled);
+              void setVisible(bool visible);
+              void toggle();
+              void shutdown();
+          
+          private:
+              bool callSetVisible(JNIEnv* env, bool visible);
+              JNIEnv* acquireEnv(bool& attached) const;
+              static void clearJavaException(JNIEnv* env, const char* where);
+          
+              JavaVM* mVm{};
+              jclass mHelperClass{};
+              jmethodID mSetVisible{};
+              jmethodID mIsVisible{};
+              jmethodID mSetLauncherButtonEnabled{};
+              std::atomic_bool mVisible{false};
+              std::mutex mMutex;
+          };
+          WEBSCREEN_BROWSER_BRIDGE_H
+          cat > 'src/BrowserBridge.cpp' <<'WEBSCREEN_BROWSER_BRIDGE_CPP'
+          #include "BrowserBridge.h"
+          
+          #include <android/log.h>
+          #include <filesystem>
+          
+          namespace {
+          constexpr const char* kTag = "WebScreenARMv7";
+          void logError(const char* message) {
+              __android_log_print(ANDROID_LOG_ERROR, kTag, "%s", message);
+          }
+          }
+          
+          JNIEnv* BrowserBridge::acquireEnv(bool& attached) const {
+              attached = false;
+              if (!mVm) return nullptr;
+              JNIEnv* env = nullptr;
+              const jint state = mVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+              if (state == JNI_OK) return env;
+              if (state != JNI_EDETACHED) return nullptr;
+              if (mVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+              attached = true;
+              return env;
+          }
+          
+          void BrowserBridge::clearJavaException(JNIEnv* env, const char* where) {
+              if (!env || !env->ExceptionCheck()) return;
+              __android_log_print(ANDROID_LOG_ERROR, kTag, "Java exception at %s", where);
+              env->ExceptionDescribe();
+              env->ExceptionClear();
+          }
+          
+          bool BrowserBridge::initialize(JavaVM* vm, const std::string& dexPath,
+                                         const std::string& optimizedDirectory,
+                                                 std::string* failureReason) {
+              std::lock_guard<std::mutex> lock(mMutex);
+              if (failureReason) failureReason->clear();
+              if (mHelperClass && mSetVisible) return true;
+              mVm = vm;
+              if (!mVm) {
+                  if (failureReason) *failureReason = "Preloader did not provide a JavaVM";
+                  logError("Preloader did not provide a JavaVM");
+                  return false;
+              }
+          
+              std::error_code ec;
+              std::filesystem::create_directories(optimizedDirectory, ec);
+              if (ec) {
+                  __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                      "Cannot create DEX optimized directory: %s",
+                                      ec.message().c_str());
+                  if (failureReason) *failureReason = "Cannot create the DEX optimized directory: " + ec.message();
+                  return false;
+              }
+              if (!std::filesystem::is_regular_file(dexPath, ec)) {
+                  __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                      "Browser helper DEX is missing: %s", dexPath.c_str());
+                  if (failureReason) *failureReason = "Browser helper DEX is missing: " + dexPath;
+                  return false;
+              }
+          
+              bool attached = false;
+              JNIEnv* env = acquireEnv(attached);
+              if (!env) {
+                  if (failureReason) *failureReason = "Could not obtain JNIEnv from Preloader JavaVM";
+                  return false;
+              }
+          
+              bool ok = false;
+              jclass dexLoaderClass = env->FindClass("dalvik/system/DexClassLoader");
+              jclass classLoaderClass = env->FindClass("java/lang/ClassLoader");
+              jclass threadClass = env->FindClass("java/lang/Thread");
+              clearJavaException(env, "finding DexClassLoader classes");
+          
+              if (!dexLoaderClass || !classLoaderClass || !threadClass) { if (failureReason) *failureReason = "Could not resolve Android DexClassLoader, ClassLoader, or Thread"; goto cleanup; }
+          
+              {
+                  const jmethodID currentThread = env->GetStaticMethodID(
+                      threadClass, "currentThread", "()Ljava/lang/Thread;");
+                  const jmethodID getContextLoader = env->GetMethodID(
+                      threadClass, "getContextClassLoader", "()Ljava/lang/ClassLoader;");
+                  if (!currentThread || !getContextLoader) { if (failureReason) *failureReason = "Could not resolve Thread class-loader methods"; goto cleanup; }
+                  jobject thread = env->CallStaticObjectMethod(threadClass, currentThread);
+                  jobject parent = env->CallObjectMethod(thread, getContextLoader);
+                  clearJavaException(env, "getting context class loader");
+                  if (!parent) {
+                      const jmethodID getSystem = env->GetStaticMethodID(
+                          classLoaderClass, "getSystemClassLoader",
+                          "()Ljava/lang/ClassLoader;");
+                      if (getSystem) parent = env->CallStaticObjectMethod(classLoaderClass, getSystem);
+                      clearJavaException(env, "getting system class loader");
+                  }
+                  if (!parent) { if (failureReason) *failureReason = "No parent Java class loader is available"; goto cleanup; }
+          
+                  const jmethodID ctor = env->GetMethodID(
+                      dexLoaderClass, "<init>",
+                      "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V");
+                  const jmethodID loadClass = env->GetMethodID(
+                      classLoaderClass, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                  if (!ctor || !loadClass) { if (failureReason) *failureReason = "Could not resolve DexClassLoader constructor or ClassLoader.loadClass"; goto cleanup; }
+          
+                  jstring dex = env->NewStringUTF(dexPath.c_str());
+                  jstring optimized = env->NewStringUTF(optimizedDirectory.c_str());
+                  jobject loader = env->NewObject(dexLoaderClass, ctor, dex, optimized,
+                                                  static_cast<jstring>(nullptr), parent);
+                  clearJavaException(env, "creating DEX class loader");
+                  if (!loader) { if (failureReason && failureReason->empty()) *failureReason = "DexClassLoader creation returned null"; goto cleanup; }
+          
+                  jstring className = env->NewStringUTF("org.levi.webscreen.BrowserOverlay");
+                  jobject localClass = env->CallObjectMethod(loader, loadClass, className);
+                  clearJavaException(env, "loading BrowserOverlay class");
+                  if (!localClass) { if (failureReason && failureReason->empty()) *failureReason = "DexClassLoader could not load org.levi.webscreen.BrowserOverlay"; goto cleanup; }
+          
+                  jclass helper = reinterpret_cast<jclass>(localClass);
+                  const jmethodID setVisible = env->GetStaticMethodID(
+                      helper, "setVisible", "(ZLjava/lang/String;)V");
+                  const jmethodID isVisible = env->GetStaticMethodID(
+                      helper, "isVisible", "()Z");
+                  const jmethodID setLauncherButtonEnabled = env->GetStaticMethodID(
+                      helper, "setLauncherButtonEnabled", "(Z)V");
+                  clearJavaException(env, "finding BrowserOverlay methods");
+                  if (!setVisible || !isVisible || !setLauncherButtonEnabled) { if (failureReason) *failureReason = "BrowserOverlay is missing one or more required static JNI methods"; goto cleanup; }
+          
+                  mHelperClass = reinterpret_cast<jclass>(env->NewGlobalRef(helper));
+                  mSetVisible = setVisible;
+                  mIsVisible = isVisible;
+                  mSetLauncherButtonEnabled = setLauncherButtonEnabled;
+                  ok = mHelperClass != nullptr;
+                  if (!ok && failureReason) *failureReason = "Could not create a global reference to BrowserOverlay";
+              }
+          
+          cleanup:
+              clearJavaException(env, "BrowserBridge.initialize cleanup");
+              if (dexLoaderClass) env->DeleteLocalRef(dexLoaderClass);
+              if (classLoaderClass) env->DeleteLocalRef(classLoaderClass);
+              if (threadClass) env->DeleteLocalRef(threadClass);
+              if (attached) mVm->DetachCurrentThread();
+              if (!ok) {
+                  const char* reason = (failureReason && !failureReason->empty())
+                      ? failureReason->c_str() : "unknown JNI/DexClassLoader initialization failure";
+                  __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                      "Failed to load Android WebView helper DEX: %s", reason);
+              }
+              return ok;
+          }
+          
+          bool BrowserBridge::callSetVisible(JNIEnv* env, bool visible) {
+              if (!env || !mHelperClass || !mSetVisible) return false;
+              jstring url = env->NewStringUTF("https://www.google.com");
+              env->CallStaticVoidMethod(mHelperClass, mSetVisible,
+                                        visible ? JNI_TRUE : JNI_FALSE, url);
+              clearJavaException(env, "BrowserOverlay.setVisible");
+              if (url) env->DeleteLocalRef(url);
+              return !env->ExceptionCheck();
+          }
+          
+          void BrowserBridge::setVisible(bool visible) {
+              mVisible.store(visible);
+              bool attached = false;
+              JNIEnv* env = acquireEnv(attached);
+              if (!env) {
+                  logError("Could not attach to JavaVM to open/close browser");
+                  return;
+              }
+              callSetVisible(env, visible);
+              if (attached) mVm->DetachCurrentThread();
+          }
+          
+          void BrowserBridge::setLauncherButtonEnabled(bool enabled) {
+              bool attached = false;
+              JNIEnv* env = acquireEnv(attached);
+              if (!env || !mHelperClass || !mSetLauncherButtonEnabled) {
+                  if (attached && mVm) mVm->DetachCurrentThread();
+                  logError("Browser helper is not ready to update its persistent WEB button");
+                  return;
+              }
+              env->CallStaticVoidMethod(mHelperClass, mSetLauncherButtonEnabled,
+                                        enabled ? JNI_TRUE : JNI_FALSE);
+              clearJavaException(env, "BrowserOverlay.setLauncherButtonEnabled");
+              if (attached) mVm->DetachCurrentThread();
+          }
+          
+          void BrowserBridge::toggle() {
+              bool attached = false;
+              JNIEnv* env = acquireEnv(attached);
+              if (!env || !mHelperClass || !mIsVisible) {
+                  if (attached && mVm) mVm->DetachCurrentThread();
+                  setVisible(true);
+                  return;
+              }
+              const bool currentlyVisible = env->CallStaticBooleanMethod(mHelperClass, mIsVisible) == JNI_TRUE;
+              clearJavaException(env, "BrowserOverlay.isVisible");
+              if (attached) mVm->DetachCurrentThread();
+              setVisible(!currentlyVisible);
+          }
+          
+          void BrowserBridge::shutdown() {
+              setVisible(false);
+              setLauncherButtonEnabled(false);
+          }
+          WEBSCREEN_BROWSER_BRIDGE_CPP
+          cat > 'src/WebScreenMod.h' <<'WEBSCREEN_WEBSCREEN_MOD_H'
+          #pragma once
+          
+          #include "BrowserBridge.h"
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <atomic>
+          #include <mutex>
+          #include <string>
+          #include <string_view>
+          #include <thread>
+          
+          class WebScreenMod {
+          public:
+              static WebScreenMod& instance();
+              WebScreenMod();
+          
+              bool load();
+              bool enable();
+              bool disable();
+              bool unload();
+          
+          private:
+              pl::mod::NativeMod& mSelf;
+              BrowserBridge mBrowser;
+              std::atomic_bool mModuleEnabled{true};
+              std::atomic_bool mStopInitialization{false};
+              std::mutex mInitControlMutex;
+              std::thread mInitThread;
+              std::string mDexPath;
+              std::string mOptimizedPath;
+              bool mModuleRegistered{false};
+          
+              bool registerUi();
+              void startBridgeInitialization();
+              void stopBridgeInitialization();
+              static void onToggle(std::string_view moduleId, bool enabled);
+          };
+          WEBSCREEN_WEBSCREEN_MOD_H
+          cat > 'src/WebScreenMod.cpp' <<'WEBSCREEN_WEBSCREEN_MOD_CPP'
+          #include "WebScreenMod.h"
+          
+          #include <pl/ModMenu.hpp>
+          #include <chrono>
+          #include <filesystem>
+          #include <exception>
+          #include <utility>
+          
+          namespace {
+          constexpr const char* kModuleId = "webscreen.browser";
+          constexpr int kBridgeAttempts = 40;
+          constexpr auto kBridgeRetryDelay = std::chrono::milliseconds(500);
+          }
+          
+          WebScreenMod& WebScreenMod::instance() {
+              static WebScreenMod mod;
+              return mod;
+          }
+          
+          WebScreenMod::WebScreenMod()
+              : mSelf(*pl::mod::NativeMod::current()) {}
+          
+          bool WebScreenMod::load() {
+              // Do not load DEX while Preloader is still performing native initialization.
+              // Android's app/context class loader may not be ready at this early phase.
+              const auto dexPath = mSelf.getResourceDir() / "browser.dex";
+              const auto optimized = mSelf.getDataDir() / "dexopt";
+              mDexPath = dexPath.string();
+              mOptimizedPath = optimized.string();
+          
+              std::error_code ec;
+              std::filesystem::create_directories(mSelf.getDataDir(), ec);
+              if (ec) {
+                  mSelf.getLogger().warn("Could not pre-create WebScreen data directory: {}",
+                                         ec.message());
+              }
+              ec.clear();
+              if (!std::filesystem::is_regular_file(dexPath, ec)) {
+                  mSelf.getLogger().error("WebScreen browser DEX is not present at {}",
+                                          mDexPath);
+              } else {
+                  mSelf.getLogger().info("WebScreen browser DEX found; bridge initialization deferred until enable");
+              }
+          
+              // A UI/Java bridge issue must not abort the entire native-mod initialization.
+              return true;
+          }
+          
+          bool WebScreenMod::registerUi() {
+              if (mModuleRegistered) return true;
+              const bool moduleOk = pl::modmenu::ModuleBuilder(kModuleId, "WebScreen Browser")
+                  .modId(mSelf.getId())
+                  .description("Open Android System WebView over Minecraft; the WEB shortcut stays attached to the game screen")
+                  .defaultEnabled(true)
+                  .onToggle(&WebScreenMod::onToggle)
+                  .registerModule();
+          
+              mModuleRegistered = moduleOk;
+              return moduleOk;
+          }
+          
+          void WebScreenMod::startBridgeInitialization() {
+              std::lock_guard<std::mutex> control(mInitControlMutex);
+              mStopInitialization.store(true);
+              if (mInitThread.joinable()) mInitThread.join();
+              mStopInitialization.store(false);
+          
+              try {
+                  mInitThread = std::thread([this]() {
+                      try {
+                          std::string lastError;
+                          for (int attempt = 1; attempt <= kBridgeAttempts &&
+                                                 !mStopInitialization.load(); ++attempt) {
+                              std::string attemptError;
+                              if (mBrowser.initialize(mSelf.getJavaVM(), mDexPath, mOptimizedPath,
+                                                      &attemptError)) {
+                                  if (!mStopInitialization.load() && mModuleEnabled.load()) {
+                                      mBrowser.setLauncherButtonEnabled(true);
+                                      mSelf.getLogger().info("WebScreen Java bridge initialized on attempt {}",
+                                                             attempt);
+                                  }
+                                  return;
+                              }
+                              lastError = attemptError;
+                              if (attempt == 1) {
+                                  mSelf.getLogger().warn("WebScreen Java bridge initialization deferred: {}", lastError);
+                              }
+                              std::this_thread::sleep_for(kBridgeRetryDelay);
+                          }
+                          if (!mStopInitialization.load()) {
+                              mSelf.getLogger().error("WebScreen Java bridge did not initialize after {} retries: {}",
+                                                      kBridgeAttempts, lastError);
+                          }
+                      } catch (const std::exception& ex) {
+                          if (!mStopInitialization.load()) {
+                              mSelf.getLogger().error("WebScreen bridge worker stopped with exception: {}", ex.what());
+                          }
+                      } catch (...) {
+                          if (!mStopInitialization.load()) {
+                              mSelf.getLogger().error("WebScreen bridge worker stopped with an unknown exception");
+                          }
+                      }
+                  });
+              } catch (const std::exception& ex) {
+                  mSelf.getLogger().error("Could not start WebScreen bridge worker: {}", ex.what());
+              } catch (...) {
+                  mSelf.getLogger().error("Could not start WebScreen bridge worker due to an unknown exception");
+              }
+          }
+          void WebScreenMod::stopBridgeInitialization() {
+              std::lock_guard<std::mutex> control(mInitControlMutex);
+              mStopInitialization.store(true);
+              if (mInitThread.joinable()) mInitThread.join();
+          }
+          
+          bool WebScreenMod::enable() {
+              mModuleEnabled.store(true);
+              if (!registerUi()) {
+                  // Keep the browser shortcut usable even if Mod Menu registration fails.
+                  mSelf.getLogger().error("Could not register WebScreen Browser Mod Menu entry; continuing bridge startup");
+              }
+              startBridgeInitialization();
+              mSelf.getLogger().info("WebScreen enabled; Java bridge initialization is running independently");
+              return true;
+          }
+          
+          bool WebScreenMod::disable() {
+              mModuleEnabled.store(false);
+              stopBridgeInitialization();
+              mBrowser.shutdown();
+              if (mModuleRegistered) {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  mModuleRegistered = false;
+              }
+              mSelf.getLogger().info("WebScreen disabled");
+              return true;
+          }
+          
+          bool WebScreenMod::unload() {
+              mModuleEnabled.store(false);
+              stopBridgeInitialization();
+              mBrowser.shutdown();
+              if (mModuleRegistered) {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  mModuleRegistered = false;
+              }
+              mSelf.getLogger().info("WebScreen unloaded");
+              return true;
+          }
+          
+          void WebScreenMod::onToggle(std::string_view moduleId, bool enabled) {
+              if (moduleId != kModuleId) return;
+              auto& mod = instance();
+              mod.mModuleEnabled.store(enabled);
+              if (enabled) {
+                  mod.startBridgeInitialization();
+              } else {
+                  mod.stopBridgeInitialization();
+                  mod.mBrowser.shutdown();
+              }
+              mod.mSelf.getLogger().info("WebScreen module {}", enabled ? "enabled" : "disabled");
+          }
+          WEBSCREEN_WEBSCREEN_MOD_CPP
+          cat > 'src/main.cpp' <<'WEBSCREEN_MAIN_CPP'
+          #include "WebScreenMod.h"
+          #include <pl/Mod.hpp>
+          
+          PL_REGISTER_MOD(WebScreenMod, WebScreenMod::instance())
+          WEBSCREEN_MAIN_CPP
+          cat > 'java/src/main/java/org/levi/webscreen/BrowserOverlay.java' <<'WEBSCREEN_BROWSER_OVERLAY_JAVA'
+          package org.levi.webscreen;
+          
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.Typeface;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.view.inputmethod.EditorInfo;
+          import android.webkit.CookieManager;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          
+          import java.lang.reflect.Field;
+          import java.lang.reflect.Method;
+          import java.util.Map;
+          
+          /**
+           * Activity-attached browser UI loaded from the native mod DEX.
+           * The small WEB shortcut is independent of LeviLauncher's external HUD-button
+           * renderer, so normal HUD visibility transitions cannot make it disappear.
+           */
+          public final class BrowserOverlay {
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static volatile long requestGeneration = 0L;
+              private static volatile boolean sVisible = false;
+              private static volatile boolean sLauncherButtonEnabled = false;
+          
+              private static FrameLayout sOverlay;
+              private static LinearLayout sPanel;
+              private static WebView sWebView;
+              private static EditText sAddress;
+              private static ProgressBar sProgress;
+              private static Activity sActivity;
+              private static TextView sLauncherButton;
+              private static ViewGroup sLauncherButtonHost;
+              private static WindowManager sLauncherButtonWindowManager;
+              private static boolean sLauncherButtonUsesWindowManager = false;
+              private static boolean sActivityLookupWarned = false;
+          
+              private BrowserOverlay() {}
+          
+              private static final Runnable BUTTON_WATCHDOG = new Runnable() {
+                  @Override public void run() {
+                      if (!sLauncherButtonEnabled) {
+                          removeLauncherButton();
+                          return;
+                      }
+                      try {
+                          Activity activity = findResumedActivity();
+                          if (activity != null) ensureLauncherButton(activity);
+                      } catch (Throwable error) {
+                          android.util.Log.w("WebScreenARMv7", "Could not refresh persistent WEB shortcut", error);
+                      }
+                      // Reattach after Activity recreation, immersive-HUD transitions,
+                      // or a view-tree rebuild. This is a low-frequency main-thread check.
+                      MAIN.postDelayed(this, 1200L);
+                  }
+              };
+          
+              public static boolean isVisible() {
+                  return sVisible;
+              }
+          
+              /** Enable/disable the always-present WEB shortcut while the mod is enabled. */
+              public static void setLauncherButtonEnabled(final boolean enabled) {
+                  sLauncherButtonEnabled = enabled;
+                  MAIN.post(() -> {
+                      MAIN.removeCallbacks(BUTTON_WATCHDOG);
+                      if (!enabled) {
+                          removeLauncherButton();
+                          hideOnMainThread();
+                      } else {
+                          BUTTON_WATCHDOG.run();
+                      }
+                  });
+              }
+          
+              private static void ensureLauncherButton(Activity activity) {
+                  if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+                  View decor = activity.getWindow().getDecorView();
+                  if (!(decor instanceof ViewGroup)) return;
+                  ViewGroup host = (ViewGroup) decor;
+          
+                  if (sLauncherButton != null && sLauncherButtonHost == host
+                          && sLauncherButton.getParent() != null) {
+                      if (!sLauncherButtonUsesWindowManager) host.bringChildToFront(sLauncherButton);
+                      return;
+                  }
+                  removeLauncherButton();
+          
+                  final float density = activity.getResources().getDisplayMetrics().density;
+                  TextView button = new TextView(activity);
+                  button.setText("WEB");
+                  button.setTextColor(Color.WHITE);
+                  button.setTextSize(13f);
+                  button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                  button.setGravity(Gravity.CENTER);
+                  button.setPadding(dp(density, 8), 0, dp(density, 8), 0);
+                  button.setBackground(roundRect(Color.argb(238, 26, 126, 86), dp(density, 10)));
+                  button.setElevation(dp(density, 24));
+                  button.setAlpha(0.96f);
+                  button.setClickable(true);
+                  button.setFocusable(false);
+                  button.setContentDescription("Open or close WebScreen browser");
+                  button.setOnClickListener(v -> {
+                      if (sVisible) setVisible(false, null);
+                      else setVisible(true, "https://www.google.com");
+                  });
+          
+                  WindowManager windowManager = (WindowManager) activity.getSystemService(Context.WINDOW_SERVICE);
+                  boolean attachedAsPanel = false;
+                  if (windowManager != null && decor.getWindowToken() != null) {
+                      try {
+                          WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                                  dp(density, 58), dp(density, 44),
+                                  WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                                  WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                          | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                          | WindowManager.LayoutParams.FLAG_SPLIT_TOUCH
+                                          | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                                  PixelFormat.TRANSLUCENT);
+                          params.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
+                          params.x = dp(density, 9);
+                          params.y = 0;
+                          params.token = decor.getWindowToken();
+                          windowManager.addView(button, params);
+                          attachedAsPanel = true;
+                          sLauncherButtonWindowManager = windowManager;
+                          sLauncherButtonUsesWindowManager = true;
+                      } catch (Throwable error) {
+                          android.util.Log.w("WebScreenARMv7", "Application-panel attach failed; using Activity decor fallback", error);
+                      }
+                  }
+          
+                  if (!attachedAsPanel) {
+                      FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                              dp(density, 58), dp(density, 44),
+                              Gravity.RIGHT | Gravity.CENTER_VERTICAL);
+                      params.rightMargin = dp(density, 9);
+                      host.addView(button, params);
+                      host.bringChildToFront(button);
+                      sLauncherButtonWindowManager = null;
+                      sLauncherButtonUsesWindowManager = false;
+                  }
+          
+                  sLauncherButton = button;
+                  sLauncherButtonHost = host;
+                  android.util.Log.i("WebScreenARMv7", "Persistent WEB shortcut attached to Minecraft Activity");
+              }
+          
+              private static void removeLauncherButton() {
+                  if (sLauncherButton != null) {
+                      try {
+                          if (sLauncherButtonUsesWindowManager && sLauncherButtonWindowManager != null) {
+                              sLauncherButtonWindowManager.removeViewImmediate(sLauncherButton);
+                          } else if (sLauncherButton.getParent() instanceof ViewGroup) {
+                              ((ViewGroup) sLauncherButton.getParent()).removeView(sLauncherButton);
+                          }
+                      } catch (Throwable ignored) {}
+                  }
+                  sLauncherButton = null;
+                  sLauncherButtonHost = null;
+                  sLauncherButtonWindowManager = null;
+                  sLauncherButtonUsesWindowManager = false;
+              }
+          
+              public static void setVisible(final boolean visible, final String startUrl) {
+                  sVisible = visible;
+                  final long generation = ++requestGeneration;
+                  MAIN.post(new Runnable() {
+                      private int attempts = 0;
+                      @Override public void run() {
+                          if (generation != requestGeneration) return;
+                          if (!visible) {
+                              hideOnMainThread();
+                              return;
+                          }
+                          Activity activity = findResumedActivity();
+                          if (activity == null) {
+                              if (attempts++ < 60) MAIN.postDelayed(this, 350L);
+                              else sVisible = false;
+                              return;
+                          }
+                          try {
+                              showOnMainThread(activity, startUrl);
+                          } catch (Throwable error) {
+                              sVisible = false;
+                              android.util.Log.e("WebScreenARMv7", "Unable to create browser overlay", error);
+                          }
+                      }
+                  });
+              }
+          
+              private static void showOnMainThread(Activity activity, String startUrl) {
+                  if (activity.isFinishing() || activity.isDestroyed()) return;
+                  View decor = activity.getWindow().getDecorView();
+                  if (!(decor instanceof ViewGroup)) return;
+                  ViewGroup host = (ViewGroup) decor;
+          
+                  if (sOverlay != null && sActivity != activity) {
+                      detachOverlay();
+                      destroyBrowser();
+                  }
+          
+                  if (sOverlay == null) buildUi(activity, startUrl);
+                  if (sOverlay.getParent() != host) {
+                      if (sOverlay.getParent() instanceof ViewGroup) {
+                          ((ViewGroup) sOverlay.getParent()).removeView(sOverlay);
+                      }
+                      host.addView(sOverlay, new ViewGroup.LayoutParams(
+                              ViewGroup.LayoutParams.MATCH_PARENT,
+                              ViewGroup.LayoutParams.MATCH_PARENT));
+                  }
+                  sActivity = activity;
+                  sVisible = true;
+                  sOverlay.setVisibility(View.VISIBLE);
+                  if (sWebView != null && sWebView.getUrl() == null) {
+                      sWebView.loadUrl(normalizeUrl(startUrl));
+                  }
+                  if (sLauncherButtonEnabled) ensureLauncherButton(activity);
+              }
+          
+              private static void hideOnMainThread() {
+                  sVisible = false;
+                  if (sOverlay != null) sOverlay.setVisibility(View.GONE);
+                  if (sLauncherButtonEnabled) {
+                      Activity activity = findResumedActivity();
+                      if (activity != null) ensureLauncherButton(activity);
+                  }
+                  if (sActivity != null && sAddress != null) {
+                      try {
+                          sActivity.getWindow().getDecorView().clearFocus();
+                      } catch (Throwable ignored) {}
+                  }
+              }
+          
+              private static void detachOverlay() {
+                  if (sOverlay != null && sOverlay.getParent() instanceof ViewGroup) {
+                      ((ViewGroup) sOverlay.getParent()).removeView(sOverlay);
+                  }
+                  sOverlay = null;
+                  sPanel = null;
+                  sAddress = null;
+                  sProgress = null;
+                  sActivity = null;
+              }
+          
+              private static void destroyBrowser() {
+                  if (sWebView != null) {
+                      try {
+                          sWebView.stopLoading();
+                          sWebView.loadUrl("about:blank");
+                          sWebView.destroy();
+                      } catch (Throwable ignored) {}
+                  }
+                  sWebView = null;
+              }
+          
+              private static void buildUi(final Activity activity, String startUrl) {
+                  final float density = activity.getResources().getDisplayMetrics().density;
+                  final int screenWidth = activity.getResources().getDisplayMetrics().widthPixels;
+                  final int screenHeight = activity.getResources().getDisplayMetrics().heightPixels;
+                  final int margin = dp(density, 12);
+          
+                  FrameLayout overlay = new FrameLayout(activity);
+                  overlay.setBackgroundColor(Color.argb(205, 0, 0, 0));
+                  overlay.setClickable(true);
+                  overlay.setFocusableInTouchMode(true);
+          
+                  LinearLayout panel = new LinearLayout(activity);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackground(roundRect(Color.rgb(248, 249, 251), dp(density, 12)));
+                  panel.setElevation(dp(density, 10));
+                  panel.setClipToOutline(true);
+          
+                  FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(
+                          Math.max(dp(density, 280), screenWidth - margin * 2),
+                          Math.max(dp(density, 300), screenHeight - margin * 2),
+                          Gravity.CENTER);
+                  overlay.addView(panel, panelParams);
+          
+                  LinearLayout toolbar = new LinearLayout(activity);
+                  toolbar.setOrientation(LinearLayout.HORIZONTAL);
+                  toolbar.setGravity(Gravity.CENTER_VERTICAL);
+                  toolbar.setPadding(dp(density, 6), dp(density, 5), dp(density, 6), dp(density, 5));
+                  toolbar.setBackgroundColor(Color.rgb(232, 235, 240));
+                  panel.addView(toolbar, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, dp(density, 48)));
+          
+                  Button back = makeButton(activity, "‹", density);
+                  Button refresh = makeButton(activity, "↻", density);
+                  Button go = makeButton(activity, "GO", density);
+                  Button close = makeButton(activity, "×", density);
+          
+                  toolbar.addView(back, new LinearLayout.LayoutParams(dp(density, 38),
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+                  toolbar.addView(refresh, new LinearLayout.LayoutParams(dp(density, 38),
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+          
+                  EditText address = new EditText(activity);
+                  address.setSingleLine(true);
+                  address.setTextSize(14f);
+                  address.setTextColor(Color.rgb(26, 32, 40));
+                  address.setHintTextColor(Color.rgb(105, 113, 124));
+                  address.setHint("Search or enter website");
+                  address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  address.setImeOptions(EditorInfo.IME_ACTION_GO);
+                  address.setPadding(dp(density, 8), 0, dp(density, 8), 0);
+                  address.setBackground(roundRect(Color.WHITE, dp(density, 7)));
+                  toolbar.addView(address, new LinearLayout.LayoutParams(0,
+                          ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                  toolbar.addView(go, new LinearLayout.LayoutParams(dp(density, 44),
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+                  toolbar.addView(close, new LinearLayout.LayoutParams(dp(density, 38),
+                          ViewGroup.LayoutParams.MATCH_PARENT));
+          
+                  ProgressBar progress = new ProgressBar(activity, null,
+                          android.R.attr.progressBarStyleHorizontal);
+                  progress.setMax(100);
+                  progress.setProgress(0);
+                  panel.addView(progress, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, dp(density, 3)));
+          
+                  WebView web = new WebView(activity);
+                  web.setBackgroundColor(Color.WHITE);
+                  web.setFocusable(true);
+                  web.setFocusableInTouchMode(true);
+                  web.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+                  WebSettings settings = web.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setDatabaseEnabled(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setSupportZoom(true);
+                  settings.setBuiltInZoomControls(true);
+                  settings.setDisplayZoomControls(false);
+                  settings.setMediaPlaybackRequiresUserGesture(true);
+                  settings.setJavaScriptCanOpenWindowsAutomatically(false);
+                  settings.setSupportMultipleWindows(false);
+                  settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+                  CookieManager.getInstance().setAcceptCookie(true);
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+          
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          return false;
+                      }
+                      @Override public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                          if (sAddress != null) sAddress.setText(url);
+                          if (sProgress != null) sProgress.setVisibility(View.VISIBLE);
+                      }
+                      @Override public void onPageFinished(WebView view, String url) {
+                          if (sAddress != null) sAddress.setText(url);
+                          if (sProgress != null) sProgress.setVisibility(View.GONE);
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override public void onProgressChanged(WebView view, int newProgress) {
+                          if (sProgress != null) {
+                              sProgress.setProgress(newProgress);
+                              sProgress.setVisibility(newProgress >= 100 ? View.GONE : View.VISIBLE);
+                          }
+                      }
+                  });
+          
+                  panel.addView(web, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+          
+                  TextView footer = new TextView(activity);
+                  footer.setText("WebScreen • Android System WebView");
+                  footer.setTextColor(Color.rgb(92, 101, 112));
+                  footer.setTextSize(10f);
+                  footer.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+                  footer.setPadding(dp(density, 8), 0, dp(density, 10), 0);
+                  panel.addView(footer, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, dp(density, 22)));
+          
+                  back.setOnClickListener(v -> {
+                      if (sWebView != null && sWebView.canGoBack()) sWebView.goBack();
+                  });
+                  refresh.setOnClickListener(v -> {
+                      if (sWebView != null) sWebView.reload();
+                  });
+                  go.setOnClickListener(v -> loadAddress());
+                  close.setOnClickListener(v -> setVisible(false, null));
+                  address.setOnEditorActionListener((v, actionId, event) -> {
+                      if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                          loadAddress();
+                          return true;
+                      }
+                      return false;
+                  });
+          
+                  sOverlay = overlay;
+                  sPanel = panel;
+                  sWebView = web;
+                  sAddress = address;
+                  sProgress = progress;
+                  sActivity = activity;
+                  address.setText(startUrl == null ? "https://www.google.com" : startUrl);
+              }
+          
+              private static void loadAddress() {
+                  if (sWebView == null || sAddress == null) return;
+                  String url = normalizeUrl(sAddress.getText().toString());
+                  sAddress.setText(url);
+                  sWebView.loadUrl(url);
+              }
+          
+              private static String normalizeUrl(String value) {
+                  String text = value == null ? "" : value.trim();
+                  if (text.length() == 0) return "https://www.google.com";
+                  if (text.startsWith("https://") || text.startsWith("http://")) return text;
+                  if (text.contains(" ") || (!text.contains(".") && !text.equalsIgnoreCase("localhost"))) {
+                      return "https://www.google.com/search?q=" + android.net.Uri.encode(text);
+                  }
+                  return "https://" + text;
+              }
+          
+              private static Button makeButton(Activity activity, String label, float density) {
+                  Button button = new Button(activity);
+                  button.setText(label);
+                  button.setTextSize(13f);
+                  button.setTextColor(Color.rgb(28, 36, 46));
+                  button.setAllCaps(false);
+                  button.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+                  button.setMinWidth(0);
+                  button.setMinimumWidth(0);
+                  button.setPadding(0, 0, 0, 0);
+                  return button;
+              }
+          
+              private static GradientDrawable roundRect(int color, int radius) {
+                  GradientDrawable drawable = new GradientDrawable();
+                  drawable.setColor(color);
+                  drawable.setCornerRadius(radius);
+                  return drawable;
+              }
+          
+              private static int dp(float density, int value) {
+                  return (int) (value * density + 0.5f);
+              }
+          
+              private static Activity findResumedActivity() {
+                  Activity fallback = null;
+                  try {
+                      Class<?> threadClass = Class.forName("android.app.ActivityThread");
+                      Method current = threadClass.getDeclaredMethod("currentActivityThread");
+                      current.setAccessible(true);
+                      Object thread = current.invoke(null);
+                      Field activitiesField = findField(threadClass, "mActivities");
+                      Object records = activitiesField.get(thread);
+                      if (records instanceof Map) {
+                          for (Object record : ((Map<?, ?>) records).values()) {
+                              Field activityField = findField(record.getClass(), "activity");
+                              Activity activity = (Activity) activityField.get(record);
+                              if (activity == null || activity.isFinishing() || activity.isDestroyed()) continue;
+                              if (!activity.getClass().getName().endsWith("MinecraftActivity")) continue;
+                              boolean paused = readBoolean(record, "paused", false);
+                              boolean stopped = readBoolean(record, "stopped", false);
+                              if (!paused && !stopped) return activity;
+                              if (fallback == null) fallback = activity;
+                          }
+                      }
+                  } catch (Throwable error) {
+                      if (!sActivityLookupWarned) {
+                          sActivityLookupWarned = true;
+                          android.util.Log.w("WebScreenARMv7", "Minecraft Activity lookup failed; persistent WEB shortcut will retry", error);
+                      }
+                  }
+                  return fallback;
+              }
+          
+              private static Field findField(Class<?> type, String name) throws NoSuchFieldException {
+                  Class<?> current = type;
+                  while (current != null) {
+                      try {
+                          Field field = current.getDeclaredField(name);
+                          field.setAccessible(true);
+                          return field;
+                      } catch (NoSuchFieldException ignored) {
+                          current = current.getSuperclass();
+                      }
+                  }
+                  throw new NoSuchFieldException(name);
+              }
+          
+              private static boolean readBoolean(Object target, String name, boolean fallback) {
+                  try {
+                      return findField(target.getClass(), name).getBoolean(target);
+                  } catch (Throwable ignored) {
+                      return fallback;
+                  }
+              }
+          }
+          WEBSCREEN_BROWSER_OVERLAY_JAVA
+
+      - name: Compile Java WebView helper to DEX
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$SDK_ROOT"
+          ANDROID_JAR="$SDK_ROOT/platforms/android-35/android.jar"
+          BUILD_TOOLS="$SDK_ROOT/build-tools/35.0.0"
+          D8="$BUILD_TOOLS/d8"
+          test -f "$ANDROID_JAR"
+          test -x "$D8"
+          mkdir -p build/java-classes build/dex resources
+          javac -source 8 -target 8 -Xlint:-options \
+            -classpath "$ANDROID_JAR" \
+            -d build/java-classes \
+            java/src/main/java/org/levi/webscreen/BrowserOverlay.java
+          mapfile -t CLASS_FILES < <(find build/java-classes -name '*.class' -type f | sort)
+          test "${#CLASS_FILES[@]}" -gt 0
+          "$D8" --min-api 29 --lib "$ANDROID_JAR" \
+            --output build/dex "${CLASS_FILES[@]}"
+          install -m 0644 build/dex/classes.dex resources/browser.dex
+          python3 - <<'PYDEX'
+          from pathlib import Path
+          data = Path('resources/browser.dex').read_bytes()
+          assert data.startswith(b'dex\n'), 'D8 did not produce a DEX file'
+          print(f'WebView helper DEX ready: {len(data)} bytes')
+          PYDEX
+
+      - name: Validate JNI attach signature
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -R --include='*.cpp' -n 'functions->AttachCurrentThread' src; then
+            echo 'Do not call AttachCurrentThread through the JNI function table on Android C++; use JavaVM::AttachCurrentThread(JNIEnv**, void*)' >&2
+            exit 1
+          fi
+          grep -Fq 'mVm->AttachCurrentThread(&env, nullptr)' src/BrowserBridge.cpp
+          grep -Fq 'setLauncherButtonEnabled' src/BrowserBridge.cpp
+          grep -Fq 'failureReason' src/BrowserBridge.h
+          grep -Fq 'failureReason' src/BrowserBridge.cpp
+          grep -Fq 'initialization deferred:' src/WebScreenMod.cpp
+          grep -Fq 'mBrowser.initialize(mSelf.getJavaVM(), mDexPath, mOptimizedPath,' src/WebScreenMod.cpp
+          grep -Fq 'kBridgeAttempts = 40' src/WebScreenMod.cpp
+          grep -Fq 'return true;' src/WebScreenMod.cpp
+          grep -Fq 'std::thread' src/WebScreenMod.h
+          grep -Fq 'BUTTON_WATCHDOG' java/src/main/java/org/levi/webscreen/BrowserOverlay.java
+          grep -Fq 'ensureLauncherButton(activity)' java/src/main/java/org/levi/webscreen/BrowserOverlay.java
+          grep -Fq 'Java bridge initialization is running independently' src/WebScreenMod.cpp
+          ! grep -Fq 'registerButton(' src/WebScreenMod.cpp
+
+      - name: Build ARMv7 native library and .levipack
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          NDK="$SDK_ROOT/ndk/28.2.13676358"
+          test -f "$NDK/build/cmake/android.toolchain.cmake"
+          cmake -S . -B build/armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_ANDROID_ROOT="$GITHUB_WORKSPACE/preloader-android"
+          cmake --build build/armv7 --target webscreen_package --parallel 2
+          mkdir -p dist
+          cp build/armv7/webscreen-1.0.23-armv7.7-armeabi-v7a.levipack dist/
+
+      - name: Verify the generated package and ARMv7 ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCHECK'
+          import json, pathlib, subprocess, tempfile, zipfile
+          pack = pathlib.Path('dist/webscreen-1.0.23-armv7.7-armeabi-v7a.levipack')
+          assert pack.is_file() and pack.stat().st_size > 0, 'Missing .levipack output'
+          with zipfile.ZipFile(pack) as z:
+              names = set(z.namelist())
+              required = {'manifest.json', 'webscreen.so', 'resources/browser.dex'}
+              missing = required - names
+              assert not missing, f'Missing package entries: {sorted(missing)}'
+              manifest = json.loads(z.read('manifest.json'))
+              assert manifest.get('type') == 'preload-native'
+              assert manifest.get('entry') == 'webscreen.so'
+              so = z.read('webscreen.so')
+              dex = z.read('resources/browser.dex')
+          assert dex.startswith(b'dex\n'), 'Invalid DEX file'
+          with tempfile.NamedTemporaryFile(suffix='.so') as f:
+              f.write(so); f.flush()
+              header = subprocess.check_output(['readelf', '-h', f.name], text=True)
+              dynamic = subprocess.check_output(['readelf', '-d', f.name], text=True)
+          assert 'ELF32' in header, 'Native library is not 32-bit ELF'
+          assert 'ARM' in header and 'AArch64' not in header, 'Native library is not ARMv7'
+          assert 'libpreloader.so' in dynamic, 'Expected Levi Preloader dependency not found'
+          print(f'PASS: {pack} ({pack.stat().st_size} bytes)')
+          print('PASS: flat .levipack layout, browser DEX, ELF32 ARM, libpreloader.so dependency')
+          PYCHECK
+
+      - name: Upload installable ARMv7 .levipack
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebScreen-1.0.23-ARMv7-v7-armeabi-v7a
+          path: dist/webscreen-1.0.23-armv7.7-armeabi-v7a.levipack
+          if-no-files-found: error
+          retention-days: 30
