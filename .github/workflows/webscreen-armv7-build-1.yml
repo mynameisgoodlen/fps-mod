@@ -1,0 +1,69 @@
+name: WebScreen ARMv7 Build (1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/**'
+      - 'java/**'
+      - 'resources/**'
+      - 'CMakeLists.txt'
+      - 'manifest.json.in'
+      - 'scripts/**'
+      - 'tests/**'
+      - '.github/workflows/webscreen-armv7-build-1.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout WebScreen port
+        uses: actions/checkout@v4
+
+      - name: Checkout Levi Preloader SDK 0.2.2
+        uses: actions/checkout@v4
+        with:
+          repository: LiteLDev/preloader-android
+          ref: 0.2.2
+          path: preloader-android
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform, build tools and NDK
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "PRELOADER_ANDROID_ROOT=$GITHUB_WORKSPACE/preloader-android" >> "$GITHUB_ENV"
+
+      - name: Install CMake and Ninja
+        run: python3 -m pip install --user cmake ninja
+
+      - name: Add build tools to PATH
+        run: |
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Build Android WebView helper DEX and ARMv7 .levipack
+        run: ./scripts/build_armv7.sh
+
+      - name: Verify package and 32-bit ELF architecture
+        run: tests/check_package.sh dist/webscreen-1.0.23-armv7.1-armeabi-v7a.levipack
+
+      - name: Upload installable ARMv7 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: WebScreen-1.0.23-ARMv7-armeabi-v7a
+          path: dist/webscreen-1.0.23-armv7.1-armeabi-v7a.levipack
+          if-no-files-found: error
+          retention-days: 30
