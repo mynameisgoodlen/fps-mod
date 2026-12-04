@@ -1,0 +1,291 @@
+name: Fakepixel Bridge Build 6 (ARMv7 Mod-only)
+
+"on":
+  workflow_dispatch:
+    inputs:
+      launcher_repository:
+        description: "Repository containing the ARMv7 LeviLauncher preloader submodule"
+        required: true
+        default: "sang765/LeviDroid-Modder"
+        type: string
+      launcher_ref:
+        description: "Branch or tag containing the preloader submodule"
+        required: true
+        default: "dev"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    name: Build ARMv7 .levipack only (no launcher APK)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout launcher headers and preloader submodule
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.launcher_repository }}
+          ref: ${{ inputs.launcher_ref }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Verify the public native-mod SDK headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="$GITHUB_WORKSPACE/app/src/main/cpp/preloader"
+          test -f "$SDK_ROOT/include/pl/Mod.hpp"
+          test -f "$SDK_ROOT/include/pl/ModMenu.hpp"
+          test -f "$SDK_ROOT/include/pl/Export.hpp"
+          echo "Using preloader SDK headers from ${{ inputs.launcher_repository }}@${{ inputs.launcher_ref }}"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install ARMv7 NDK, CMake, Ninja, and zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "ndk;28.2.13676358" "cmake;3.31.6"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip
+          echo "$ANDROID_HOME/cmake/3.31.6/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+
+      - name: Generate the mod-only CMake project and native source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p fakepixel-bridge/src dist
+
+          cat > fakepixel-bridge/CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(fakepixel_bridge LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          if(NOT ANDROID)
+            message(FATAL_ERROR "This workflow must use the Android NDK toolchain")
+          endif()
+
+          if(NOT DEFINED PRELOADER_ANDROID_ROOT OR
+             NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/Mod.hpp" OR
+             NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/ModMenu.hpp")
+            message(FATAL_ERROR "The LeviLauncher preloader public SDK headers were not found")
+          endif()
+
+          # Mod.hpp includes Logger.hpp, which includes fmt headers. Link the
+          # header-only fmt target; do not build or package another preloader.
+          include(FetchContent)
+          FetchContent_Declare(
+            fmt
+            GIT_REPOSITORY https://github.com/fmtlib/fmt.git
+            GIT_TAG 11.2.0
+          )
+          set(FMT_DOC OFF CACHE BOOL "Disable fmt docs" FORCE)
+          set(FMT_TEST OFF CACHE BOOL "Disable fmt tests" FORCE)
+          set(FMT_INSTALL OFF CACHE BOOL "Disable fmt install" FORCE)
+          FetchContent_MakeAvailable(fmt)
+
+          add_library(fakepixel_bridge SHARED src/FakepixelBridge.cpp)
+          target_include_directories(fakepixel_bridge PRIVATE
+            "${PRELOADER_ANDROID_ROOT}/include"
+          )
+          target_link_libraries(fakepixel_bridge PRIVATE fmt::fmt-header-only)
+          target_compile_options(fakepixel_bridge PRIVATE
+            -Wall -Wextra -Wpedantic
+            -fvisibility=hidden
+            -fvisibility-inlines-hidden
+          )
+          # LeviLauncher provides the PL_* runtime symbols from its already
+          # installed preloader. Keep those as runtime imports; do not rebuild
+          # or modify the launcher APK.
+          target_link_options(fakepixel_bridge PRIVATE
+            "-Wl,--unresolved-symbols=ignore-all"
+            "-Wl,-z,max-page-size=16384"
+          )
+          CMAKE
+
+          cat > fakepixel-bridge/src/FakepixelBridge.cpp <<'CPP'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+
+          #include <array>
+          #include <string>
+          #include <string_view>
+
+          namespace {
+
+          constexpr std::string_view kModuleId = "fakepixel_bridge.connection_helper";
+
+          void setConnectionHint(bool visible) {
+              if (!visible) {
+                  pl::modmenu::submitDrawCommands(kModuleId, std::span<const pl::modmenu::DrawCommand>{});
+                  return;
+              }
+
+              std::array<pl::modmenu::DrawCommand, 2> commands{};
+
+              commands[0].type = pl::modmenu::DrawCommandType::Text;
+              commands[0].x = 18.0f;
+              commands[0].y = 32.0f;
+              commands[0].size = 18.0f;
+              commands[0].color = 0xFFFFFFFF;
+              commands[0].text = "Start Geyser in Termux before joining";
+
+              commands[1].type = pl::modmenu::DrawCommandType::Text;
+              commands[1].x = 18.0f;
+              commands[1].y = 56.0f;
+              commands[1].size = 18.0f;
+              commands[1].color = 0xFFFFFFFF;
+              commands[1].text = "Fakepixel: 127.0.0.1  Port: 19132";
+
+              pl::modmenu::submitDrawCommands(kModuleId, commands);
+          }
+
+          class FakepixelBridgeMod {
+          public:
+              static FakepixelBridgeMod& instance() {
+                  static FakepixelBridgeMod value;
+                  return value;
+              }
+
+              bool load() {
+                  return true;
+              }
+
+              bool enable() {
+                  auto* current = ll::mod::NativeMod::current();
+                  if (!current) return false;
+
+                  return pl::modmenu::ModuleBuilder(
+                      std::string(kModuleId), "Fakepixel Bridge")
+                      .modId(current->getId())
+                      .description(
+                          "Connection helper only. Start your existing Geyser Standalone session in Termux, "
+                          "then connect to 127.0.0.1:19132. This mod does not start Termux or Geyser.")
+                      .defaultEnabled(false)
+                      .onToggle([](std::string_view, bool enabled) {
+                          setConnectionHint(enabled);
+                      })
+                      .registerModule();
+              }
+
+              bool disable() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  return true;
+              }
+
+              bool unload() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  return true;
+              }
+          };
+
+          } // namespace
+
+          PL_REGISTER_MOD(FakepixelBridgeMod, FakepixelBridgeMod::instance())
+          CPP
+
+          cat > fakepixel-bridge/manifest.json <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "Fakepixel Bridge",
+            "author": "mynameisgoodlen",
+            "version": "1.1.0-armv7-modonly",
+            "entry": "libfakepixel_bridge.so",
+            "minecraft_versions": ["1.26.*"]
+          }
+          JSON
+
+      - name: Compile the ARMv7 native mod (no APK or preloader build)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S fakepixel-bridge -B build/fakepixel-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_ANDROID_ROOT="$GITHUB_WORKSPACE/app/src/main/cpp/preloader"
+          cmake --build build/fakepixel-armv7 --target fakepixel_bridge --parallel 2
+
+          LIB="build/fakepixel-armv7/libfakepixel_bridge.so"
+          if [ ! -s "$LIB" ]; then
+            LIB="$(find build/fakepixel-armv7 -type f -name libfakepixel_bridge.so -print -quit)"
+          fi
+          test -n "$LIB"
+          test -s "$LIB"
+
+          readelf -h "$LIB" | grep -q 'ELF32'
+          readelf -h "$LIB" | grep -q 'ARM'
+          readelf --dyn-syms -W "$LIB" | grep -Fq 'PLGetModRegistration'
+
+          # Regression guard for the exact symbol that broke Build 5.
+          if readelf --dyn-syms -W "$LIB" | grep -Fq '_ZN2pl7runtime22CallActivityVoidMethodEPKc'; then
+            echo "ERROR: the mod still imports CallActivityVoidMethod"
+            exit 1
+          fi
+
+          mkdir -p package/fakepixel_bridge
+          cp fakepixel-bridge/manifest.json package/fakepixel_bridge/manifest.json
+          cp "$LIB" package/fakepixel_bridge/libfakepixel_bridge.so
+          (cd package && zip -9 -r ../dist/Fakepixel-Bridge-ARMv7.levipack fakepixel_bridge)
+
+          cat > dist/INSTALL.txt <<'TXT'
+          Fakepixel Bridge Build 6 — ARMv7 mod-only package
+
+          This artifact contains only Fakepixel-Bridge-ARMv7.levipack.
+          It does NOT contain or build a LeviLauncher APK.
+
+          Important limitation:
+          The mod uses only the existing Preloader Mod Menu API. It cannot
+          start Termux or Geyser automatically, because the existing launcher
+          does not expose the required Activity callback and a .levipack cannot
+          add Android manifest permissions.
+
+          Use:
+          1. Start your already-installed Geyser Standalone session in Termux.
+          2. Leave Geyser running while you play.
+          3. In Minecraft Bedrock, add a server with address 127.0.0.1 and port 19132.
+          4. Enable Fakepixel Bridge in the Mod Menu only to show the connection reminder.
+
+          The package is built for armeabi-v7a / Android API 29 and Minecraft 1.26.*.
+          A successful CI build still requires a test on the phone.
+          TXT
+
+          unzip -l dist/Fakepixel-Bridge-ARMv7.levipack
+          unzip -p dist/Fakepixel-Bridge-ARMv7.levipack fakepixel_bridge/manifest.json >/dev/null
+          unzip -p dist/Fakepixel-Bridge-ARMv7.levipack fakepixel_bridge/libfakepixel_bridge.so >/dev/null
+
+      - name: Upload the .levipack only
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fakepixel-Bridge-ARMv7-build-6
+          if-no-files-found: error
+          path: |
+            dist/Fakepixel-Bridge-ARMv7.levipack
+            dist/INSTALL.txt
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Fakepixel Bridge Build 6 — mod only
+
+          - Output: `Fakepixel-Bridge-ARMv7.levipack`
+          - ABI: `armeabi-v7a`
+          - Minecraft target: `1.26.*`
+          - Launcher APK build: **not included**
+          - Launcher manifest/preloader patch: **not included**
+          - `CallActivityVoidMethod` import: explicitly checked and rejected
+
+          **Runtime limitation:** this package cannot launch Termux/Geyser by itself. Start the existing Geyser Standalone session in Termux first, then connect in Bedrock to `127.0.0.1:19132`. The Mod Menu toggle only displays the connection reminder.
+          SUMMARY
