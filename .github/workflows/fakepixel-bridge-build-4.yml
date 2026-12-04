@@ -1,0 +1,435 @@
+name: Fakepixel Bridge Build 3
+
+"on":
+  workflow_dispatch:
+    inputs:
+      launcher_repository:
+        description: "ARMv7-capable LeviLauncher source repository (owner/name)"
+        required: true
+        default: "sang765/LeviDroid-Modder"
+        type: string
+      launcher_ref:
+        description: "Launcher branch or tag"
+        required: true
+        default: "dev"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    name: Build matching ARMv7 launcher APK and Fakepixel .levipack
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout launcher source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.launcher_repository }}
+          ref: ${{ inputs.launcher_ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Verify source tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f ./gradlew
+          test -f app/build.gradle
+          test -f app/src/main/cpp/preloader/src/pl/runtime/JavaRuntime.h
+          test -f app/src/main/cpp/preloader/include/pl/Mod.hpp
+          chmod +x ./gradlew
+          echo "Source: ${{ inputs.launcher_repository }} @ ${{ inputs.launcher_ref }}"
+          git log -1 --oneline
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android build tools and CMake
+        run: sdkmanager "build-tools;35.0.0" "cmake;3.31.6" "ndk;28.2.13676358"
+
+      - name: Set up NDK environment
+        shell: bash
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/cmake/3.31.6/bin" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "2.9.9"
+          actions-cache-folder: .xmake-cache
+          actions-cache-key: ubuntu-ci
+
+      - name: Create CI-only Google Services config
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app
+          cat > app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "ci-placeholder",
+              "storage_bucket": "ci-placeholder.appspot.com"
+            },
+            "client": [{
+              "client_info": {
+                "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                "android_client_info": { "package_name": "org.levimc.launcher" }
+              },
+              "oauth_client": [],
+              "api_key": [{ "current_key": "AIzaSyCIOnlyPlaceholderKey" }],
+              "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+            }],
+            "configuration_version": "1"
+          }
+          JSON
+
+      - name: Inject optional build API keys
+        shell: bash
+        env:
+          CF_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+        run: |
+          printf 'curseforge.api_key=%s\n' "$CF_API_KEY" >> local.properties
+          printf 'discord.client_id=%s\n' "$DISCORD_CLIENT_ID" >> local.properties
+
+      - name: Patch preloader export and add Termux integration to this APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import base64
+          import re
+
+          root = Path.cwd()
+
+          # The mod's toggle calls this function. It must be exported by the
+          # exact libpreloader.so packaged inside the APK installed on the phone.
+          header = root / "app/src/main/cpp/preloader/src/pl/runtime/JavaRuntime.h"
+          source = header.read_text(encoding="utf-8")
+          if '#include "pl/Export.hpp"' not in source:
+              anchor = '#include "pl/Platform.hpp"'
+              if anchor not in source:
+                  raise SystemExit("JavaRuntime.h include anchor not found")
+              source = source.replace(anchor, anchor + '\n#include "pl/Export.hpp"', 1)
+          declaration = 'void CallActivityVoidMethod(const char *methodName);'
+          exported = 'PL_EXPORT void CallActivityVoidMethod(const char *methodName);'
+          if exported not in source:
+              if declaration not in source:
+                  raise SystemExit("CallActivityVoidMethod declaration not found")
+              source = source.replace(declaration, exported, 1)
+          header.write_text(source, encoding="utf-8")
+
+          # RUN_COMMAND permission belongs to the launcher APK, not the .levipack.
+          manifest = root / "app/src/main/AndroidManifest.xml"
+          xml = manifest.read_text(encoding="utf-8")
+          permission = '<uses-permission android:name="com.termux.permission.RUN_COMMAND" />'
+          if permission not in xml:
+              m, n = re.subn(r'(<manifest\b[^>]*>)', lambda x: x.group(1) + '\n    ' + permission, xml, count=1)
+              if n != 1:
+                  raise SystemExit("Could not insert Termux RUN_COMMAND permission")
+              xml = m
+          package_query = '<package android:name="com.termux" />'
+          if package_query not in xml:
+              if '<queries>' in xml:
+                  xml = xml.replace('<queries>', '<queries>\n        ' + package_query, 1)
+              else:
+                  m, n = re.subn(
+                      r'(<manifest\b[^>]*>)',
+                      lambda x: x.group(1) + '\n    <queries>\n        ' + package_query + '\n    </queries>',
+                      xml,
+                      count=1,
+                  )
+                  if n != 1:
+                      raise SystemExit("Could not add Termux package visibility query")
+                  xml = m
+          manifest.write_text(xml, encoding="utf-8")
+
+          # The user already installed Geyser and configured config.yml in Termux.
+          # These scripts start/stop that existing jar without downloading or
+          # rewriting the user's Termux files.
+          start_script = '''set -eu
+          cd "$HOME"
+          if [ ! -s Geyser-Standalone.jar ]; then
+            echo "Geyser-Standalone.jar is missing from Termux home."
+            exit 1
+          fi
+          if [ ! -s config.yml ]; then
+            echo "Geyser config.yml is missing from Termux home."
+            exit 1
+          fi
+          java_major="$(java -XshowSettings:properties -version 2>&1 | awk -F'= ' '/java.specification.version/ {print $2; exit}')"
+          if [ -z "$java_major" ] || [ "$java_major" -lt 21 ]; then
+            echo "Geyser requires Java 21 or newer; detected: ${java_major:-unknown}"
+            exit 1
+          fi
+          if [ -s geyser.pid ] && kill -0 "$(cat geyser.pid)" 2>/dev/null; then
+            echo "Geyser is already running (PID $(cat geyser.pid))."
+            exit 0
+          fi
+          nohup java -Xms64M -Xmx384M -jar "$HOME/Geyser-Standalone.jar" > "$HOME/geyser.log" 2>&1 < /dev/null &
+          echo $! > "$HOME/geyser.pid"
+          sleep 2
+          if ! kill -0 "$(cat geyser.pid)" 2>/dev/null; then
+            echo "Geyser failed to stay running. Last log output:"
+            tail -n 60 "$HOME/geyser.log" || true
+            rm -f "$HOME/geyser.pid"
+            exit 1
+          fi
+          echo "Geyser started. Bedrock server: 127.0.0.1:19132"
+          '''
+          stop_script = '''set -eu
+          cd "$HOME"
+          if [ -s geyser.pid ]; then
+            kill "$(cat geyser.pid)" 2>/dev/null || true
+            rm -f geyser.pid
+          fi
+          echo "Fakepixel Bridge stop request completed."
+          '''
+          start_b64 = base64.b64encode(start_script.encode()).decode()
+          stop_b64 = base64.b64encode(stop_script.encode()).decode()
+
+          activity = root / "app/src/main/java/org/levimc/launcher/core/minecraft/MinecraftActivity.kt"
+          kt = activity.read_text(encoding="utf-8")
+          insertion = '    private fun configureMinecraftFirebase() {'
+          if insertion not in kt:
+              raise SystemExit("MinecraftActivity insertion anchor not found")
+          if 'fun startFakepixelBridge()' not in kt:
+              methods = f'''    /** Starts the already-installed Geyser Standalone instance through Termux. */
+              fun startFakepixelBridge() {{
+                  runOnUiThread {{
+                      val script = String(android.util.Base64.decode("{start_b64}", android.util.Base64.DEFAULT), Charsets.UTF_8)
+                      dispatchFakepixelTermuxCommand(script, "Fakepixel Bridge start", "Starts local Geyser for Fakepixel")
+                  }}
+              }}
+
+              /** Stops a Geyser process started by this integration. */
+              fun stopFakepixelBridge() {{
+                  runOnUiThread {{
+                      val script = String(android.util.Base64.decode("{stop_b64}", android.util.Base64.DEFAULT), Charsets.UTF_8)
+                      dispatchFakepixelTermuxCommand(script, "Fakepixel Bridge stop", "Stops local Geyser")
+                  }}
+              }}
+
+              private fun dispatchFakepixelTermuxCommand(script: String, label: String, description: String) {{
+                  try {{
+                      val command = android.content.Intent().apply {{
+                          setClassName("com.termux", "com.termux.app.RunCommandService")
+                          action = "com.termux.RUN_COMMAND"
+                          putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+                          putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", script))
+                          putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home")
+                          putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+                          putExtra("com.termux.RUN_COMMAND_COMMAND_LABEL", label)
+                          putExtra("com.termux.RUN_COMMAND_COMMAND_DESCRIPTION", description)
+                      }}
+                      startService(command)
+                      android.widget.Toast.makeText(this, "$label requested. Check Termux home/geyser.log for status.", android.widget.Toast.LENGTH_LONG).show()
+                  }} catch (error: Exception) {{
+                      android.widget.Toast.makeText(this, "Termux command failed: ${{error.message ?: error.javaClass.simpleName}}", android.widget.Toast.LENGTH_LONG).show()
+                  }}
+              }}
+
+          '''
+              kt = kt.replace(insertion, methods + insertion, 1)
+          activity.write_text(kt, encoding="utf-8")
+          PY
+
+      - name: Generate native Fakepixel Bridge mod source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p fakepixel-bridge/mod/src package/fakepixel-bridge
+          cat > fakepixel-bridge/mod/CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(fakepixel_bridge LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          if(NOT ANDROID)
+            message(FATAL_ERROR "Fakepixel Bridge must be built with the Android NDK")
+          endif()
+          if(NOT DEFINED PRELOADER_ANDROID_ROOT OR NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/Mod.hpp")
+            message(FATAL_ERROR "Preloader SDK headers not found")
+          endif()
+          add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+          add_library(fakepixel_bridge SHARED src/FakepixelBridge.cpp)
+          target_include_directories(fakepixel_bridge PRIVATE "${PRELOADER_ANDROID_ROOT}/include" "${PRELOADER_ANDROID_ROOT}/src")
+          target_link_libraries(fakepixel_bridge PRIVATE preloader)
+          find_library(ANDROID_LOG_LIB log)
+          if(ANDROID_LOG_LIB)
+            target_link_libraries(fakepixel_bridge PRIVATE "${ANDROID_LOG_LIB}")
+          endif()
+          target_compile_options(fakepixel_bridge PRIVATE -Wall -Wextra -Wpedantic)
+          CMAKE
+
+          cat > fakepixel-bridge/mod/src/FakepixelBridge.cpp <<'CPP'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/runtime/JavaRuntime.h>
+          #include <string>
+          #include <string_view>
+
+          namespace {
+          constexpr std::string_view kModuleId = "fakepixel_bridge.main";
+
+          class FakepixelBridgeMod {
+          public:
+              static FakepixelBridgeMod& instance() {
+                  static FakepixelBridgeMod value;
+                  return value;
+              }
+              bool load() { return true; }
+              bool enable() {
+                  auto* current = ll::mod::NativeMod::current();
+                  if (!current) return false;
+                  return pl::modmenu::ModuleBuilder(std::string(kModuleId), "Fakepixel Bridge")
+                      .modId(current->getId())
+                      .description("Start/stop the Geyser bridge in Termux. Requires the matching Build 3 launcher APK.")
+                      .defaultEnabled(false)
+                      .onToggle([](std::string_view, bool enabled) {
+                          pl::runtime::CallActivityVoidMethod(enabled ? "startFakepixelBridge" : "stopFakepixelBridge");
+                      })
+                      .registerModule();
+              }
+              bool disable() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  pl::runtime::CallActivityVoidMethod("stopFakepixelBridge");
+                  return true;
+              }
+              bool unload() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  pl::runtime::CallActivityVoidMethod("stopFakepixelBridge");
+                  return true;
+              }
+          };
+          } // namespace
+
+          PL_REGISTER_MOD(FakepixelBridgeMod, FakepixelBridgeMod::instance())
+          CPP
+
+          cat > fakepixel-bridge/mod/manifest.json <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "Fakepixel Bridge",
+            "author": "mynameisgoodlen",
+            "version": "1.0.0-build3",
+            "entry": "libfakepixel_bridge.so",
+            "minecraft_versions": []
+          }
+          JSON
+
+      - name: Compile ARMv7 native mod and package .levipack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S fakepixel-bridge/mod -B build/fakepixel-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_ANDROID_ROOT="$GITHUB_WORKSPACE/app/src/main/cpp/preloader"
+          cmake --build build/fakepixel-armv7 --target fakepixel_bridge --parallel 2
+          LIB="$(find build/fakepixel-armv7 -name libfakepixel_bridge.so -type f | head -n 1)"
+          test -s "$LIB"
+          cp fakepixel-bridge/mod/manifest.json package/fakepixel-bridge/manifest.json
+          cp "$LIB" package/fakepixel-bridge/libfakepixel_bridge.so
+          readelf -h package/fakepixel-bridge/libfakepixel_bridge.so | grep -q 'ARM'
+          readelf --dyn-syms -W package/fakepixel-bridge/libfakepixel_bridge.so | grep -Fq 'PLGetModRegistration'
+          readelf --dyn-syms -W package/fakepixel-bridge/libfakepixel_bridge.so | grep -Fq '_ZN2pl7runtime22CallActivityVoidMethodEPKc'
+          (cd package/fakepixel-bridge && zip -9 -r ../Fakepixel-Bridge-ARMv7.levipack .)
+
+      - name: Build matching launcher APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon clean assembleDebug
+          find app/build/outputs/apk -maxdepth 5 -type f -name '*.apk' -print
+
+      - name: Verify that the APK provides the mod's required ABI and Termux permission
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_SOURCE=""
+          while IFS= read -r candidate; do
+            if unzip -l "$candidate" | grep -q 'lib/armeabi-v7a/libpreloader.so'; then
+              APK_SOURCE="$candidate"
+              break
+            fi
+          done < <(find app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ -z "$APK_SOURCE" ]; then
+            echo "No APK containing lib/armeabi-v7a/libpreloader.so was produced."
+            exit 1
+          fi
+
+          mkdir -p package
+          cp "$APK_SOURCE" package/Fakepixel-Bridge-ARMv7.apk
+          APK_PRELOADER="$RUNNER_TEMP/libpreloader-armv7.so"
+          unzip -p package/Fakepixel-Bridge-ARMv7.apk lib/armeabi-v7a/libpreloader.so > "$APK_PRELOADER"
+          test -s "$APK_PRELOADER"
+          SYMBOL='_ZN2pl7runtime22CallActivityVoidMethodEPKc'
+          readelf --dyn-syms -W "$APK_PRELOADER" | grep -F "$SYMBOL" | grep -Eq 'GLOBAL[[:space:]]+DEFAULT'
+          readelf --dyn-syms -W package/fakepixel-bridge/libfakepixel_bridge.so | grep -Fq "$SYMBOL"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions package/Fakepixel-Bridge-ARMv7.apk | grep -q 'com.termux.permission.RUN_COMMAND'
+          test -s package/Fakepixel-Bridge-ARMv7.levipack
+          cat > package/INSTALL.txt <<'TXT'
+          Fakepixel Bridge Build 3
+
+          This artifact contains BOTH a matching launcher APK and the native .levipack.
+          The APK is required: it includes the exported preloader callback and Termux RUN_COMMAND permission.
+
+          IMPORTANT: Try installing the APK as an update over your existing LeviLauncher.
+          If Android rejects it because of a signature conflict, DO NOT uninstall the old app.
+          Report the exact message first; uninstalling may erase locally stored app/mod data.
+
+          After the matching APK is installed, import the .levipack in LeviLauncher.
+          TXT
+          echo "Verified launcher APK: $APK_SOURCE"
+          echo "Verified exported preloader symbol: $SYMBOL"
+          echo "Verified Termux RUN_COMMAND permission."
+
+      - name: Upload Build 3 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fakepixel-Bridge-ARMv7-build-3
+          if-no-files-found: error
+          path: |
+            package/Fakepixel-Bridge-ARMv7.apk
+            package/Fakepixel-Bridge-ARMv7.levipack
+            package/INSTALL.txt
+
+      - name: Write setup instructions
+        if: always()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Fakepixel Bridge Build 3
+
+          **This is a paired build. The .levipack must be used with the APK from this same artifact.**
+
+          1. Try installing `Fakepixel-Bridge-ARMv7.apk` as an update over the current LeviLauncher. Do not uninstall first. If Android reports a signature conflict, stop and report the exact message.
+          2. Import `Fakepixel-Bridge-ARMv7.levipack` in LeviLauncher.
+          3. In Termux, ensure `Geyser-Standalone.jar` and its configured `config.yml` are in `$HOME`.
+          4. In `~/.termux/termux.properties`, set `allow-external-apps=true`, then run `termux-reload-settings`.
+          5. In Android Settings, grant LeviLauncher the **Run commands in Termux environment** (`com.termux.permission.RUN_COMMAND`) permission.
+          6. Stop any manually running Geyser instance with Ctrl+C in Termux before the first mod test.
+          7. Start Minecraft and enable **Fakepixel Bridge** in the Mod Menu. It starts the existing Geyser jar in Termux.
+          8. Add/connect to Bedrock server `127.0.0.1`, port `19132`.
+          9. Disable the module to stop the Geyser process started by the mod.
+
+          The CI job verifies that the APK's ARMv7 `libpreloader.so` exports the exact symbol the `.so` imports, and that the APK declares Termux's required permission. A successful CI build still needs on-device validation.
+          SUMMARY
