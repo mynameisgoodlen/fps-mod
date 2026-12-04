@@ -1,0 +1,401 @@
+name: Fakepixel Bridge Build 2
+
+on:
+  workflow_dispatch:
+    inputs:
+      launcher_repository:
+        description: "Launcher source repository (owner/name)"
+        required: true
+        default: "sang765/LeviDroid-Modder"
+        type: string
+      launcher_ref:
+        description: "Launcher branch or tag"
+        required: true
+        default: "dev"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    name: Build ARMv7 APK and Fakepixel .levipack
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout the ARM32-capable LeviLauncher source and submodules
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.launcher_repository }}
+          ref: ${{ inputs.launcher_ref }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Verify the checked-out launcher source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f ./gradlew || { echo "The selected source repository has no ./gradlew at its root."; exit 1; }
+          test -f app/build.gradle || { echo "The selected source repository has no app/build.gradle."; exit 1; }
+          test -f app/src/main/cpp/preloader/src/pl/runtime/JavaRuntime.h || { echo "The selected source repository is missing the expected Preloader source tree/submodule."; exit 1; }
+          chmod +x ./gradlew
+          echo "Building source repository: ${{ inputs.launcher_repository }} @ ${{ inputs.launcher_ref }}"
+          git log -1 --oneline
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android Build Tools, CMake, and packaging tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build zip unzip binutils
+          sdkmanager "build-tools;35.0.0" "cmake;3.31.6"
+
+      - name: Set up Android NDK
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Set up Xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: "2.9.9"
+          actions-cache-folder: .xmake-cache
+          actions-cache-key: ubuntulinux-ci
+
+      - name: Prepare CI-only Google Services config
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app
+          cat > app/google-services.json <<'JSON'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "ci-placeholder",
+              "storage_bucket": "ci-placeholder.appspot.com"
+            },
+            "client": [{
+              "client_info": {
+                "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+                "android_client_info": { "package_name": "org.levimc.launcher" }
+              },
+              "oauth_client": [],
+              "api_key": [{ "current_key": "AIzaSyCIOnlyPlaceholderKey" }],
+              "services": { "appinvite_service": { "other_platform_oauth_client": [] } }
+            }],
+            "configuration_version": "1"
+          }
+          JSON
+
+      - name: Inject optional build API keys
+        env:
+          CF_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
+          DISCORD_CLIENT_ID: ${{ secrets.DISCORD_CLIENT_ID }}
+        run: |
+          echo "curseforge.api_key=${CF_API_KEY}" >> local.properties
+          echo "discord.client_id=${DISCORD_CLIENT_ID}" >> local.properties
+
+      - name: Patch preloader export and launcher Termux hooks for this build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          root = Path.cwd()
+
+          header = root / "app/src/main/cpp/preloader/src/pl/runtime/JavaRuntime.h"
+          h = header.read_text()
+          if '#include "pl/Export.hpp"' not in h:
+              h = h.replace('#include "pl/Platform.hpp"', '#include "pl/Platform.hpp"\n#include "pl/Export.hpp"')
+          old = 'void CallActivityVoidMethod(const char *methodName);'
+          new = 'PL_EXPORT void CallActivityVoidMethod(const char *methodName);'
+          if new not in h:
+              if old not in h:
+                  raise SystemExit('Could not find CallActivityVoidMethod declaration in preloader')
+              h = h.replace(old, new, 1)
+          header.write_text(h)
+
+          manifest = root / "app/src/main/AndroidManifest.xml"
+          m = manifest.read_text()
+          permission = '<uses-permission android:name="com.termux.permission.RUN_COMMAND" />'
+          if permission not in m:
+              m, count = re.subn(
+                  r'(<manifest\b[^>]*>)',
+                  lambda match: match.group(1) + '\n    ' + permission,
+                  m,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit('Could not locate the manifest root element')
+          package = '<package android:name="com.termux" />'
+          if package not in m:
+              if '<queries>' in m:
+                  m = m.replace('    <queries>', '    <queries>\n        ' + package, 1)
+              else:
+                  m, count = re.subn(
+                      r'(<manifest\b[^>]*>)',
+                      lambda match: match.group(1) + '\n    <queries>\n        ' + package + '\n    </queries>',
+                      m,
+                      count=1,
+                  )
+                  if count != 1:
+                      raise SystemExit('Could not add the Android package visibility query')
+          manifest.write_text(m)
+
+          activity = root / "app/src/main/java/org/levimc/launcher/core/minecraft/MinecraftActivity.kt"
+          a = activity.read_text()
+          marker = '    private fun configureMinecraftFirebase() {'
+          if marker not in a:
+              raise SystemExit('MinecraftActivity insertion point not found')
+          if 'fun startFakepixelBridge()' not in a:
+              companion_marker = '        private const val PRELOADER_DOCUMENT_REQUEST = 0x4C50'
+              if companion_marker not in a:
+                  raise SystemExit('MinecraftActivity companion object anchor not found')
+              constants = '''\n        private const val START_FAKEPIXEL_SCRIPT_B64 = "c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKbWtkaXIgLXAgIiRCUklER0VfRElSIgpjZCAiJEJSSURHRV9ESVIiCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBDaGVja2luZyBUZXJtdXggcnVudGltZS4uLiIKSkFWQV9NQUpPUj0iJChqYXZhIC12ZXJzaW9uIDI+JjEgfCBzZWQgLW4gJzFzLy4qdmVyc2lvbiAiXChbMC05XSpcKS4qL1wxL3AnIHx8IHRydWUpIgppZiBbIC16ICIkSkFWQV9NQUpPUiIgXSB8fCBbICIkSkFWQV9NQUpPUiIgLWx0IDE3IF0gfHwgISBjb21tYW5kIC12IGN1cmwgPi9kZXYvbnVsbCAyPiYxIHx8ICEgY29tbWFuZCAtdiBweXRob24zID4vZGV2L251bGwgMj4mMTsgdGhlbgogIHBrZyB1cGRhdGUgLXkKICBwa2cgaW5zdGFsbCAteSBvcGVuamRrLTE3IGN1cmwgcHl0aG9uCmZpCmlmIFsgISAtcyBHZXlzZXItU3RhbmRhbG9uZS5qYXIgXTsgdGhlbgogIGVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBEb3dubG9hZGluZyBvZmZpY2lhbCBHZXlzZXIgU3RhbmRhbG9uZS4uLiIKICBjdXJsIC0tcmV0cnkgMyAtLXJldHJ5LWRlbGF5IDIgLWZMIFwKICAgICJodHRwczovL2Rvd25sb2FkLmdleXNlcm1jLm9yZy92Mi9wcm9qZWN0cy9nZXlzZXIvdmVyc2lvbnMvbGF0ZXN0L2J1aWxkcy9sYXRlc3QvZG93bmxvYWRzL3N0YW5kYWxvbmUiIFwKICAgIC1vIEdleXNlci1TdGFuZGFsb25lLmphci50bXAKICBtdiBHZXlzZXItU3RhbmRhbG9uZS5qYXIudG1wIEdleXNlci1TdGFuZGFsb25lLmphcgpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIENyZWF0aW5nIGRlZmF1bHQgR2V5c2VyIGNvbmZpZ3VyYXRpb24uLi4iCiAgamF2YSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGZpcnN0LXJ1bi5sb2cgMj4mMSAmCiAgQk9PVF9QSUQ9JCEKICBmb3IgaSBpbiAkKHNlcSAxIDYwKTsgZG8KICAgIFsgLXMgY29uZmlnLnltbCBdICYmIGJyZWFrCiAgICBraWxsIC0wICIkQk9PVF9QSUQiIDI+L2Rldi9udWxsIHx8IGJyZWFrCiAgICBzbGVlcCAxCiAgZG9uZQogIGtpbGwgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQogIHdhaXQgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIEdleXNlciBkaWQgbm90IGNyZWF0ZSBjb25maWcueW1sLiBTZWUgJEJSSURHRV9ESVIvZmlyc3QtcnVuLmxvZyIKICBleGl0IDEKZmkKcHl0aG9uMyAtIDw8J1BZQ09ORklHJwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKaW1wb3J0IHJlCnAgPSBQYXRoKCJjb25maWcueW1sIikKcyA9IHAucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIpCmRlZiBzZXRfc2VjdGlvbihzZWN0aW9uLCB2YWx1ZXMpOgogICAgZ2xvYmFsIHMKICAgIG0gPSByZS5zZWFyY2gociIoP20pXiIgKyByZS5lc2NhcGUoc2VjdGlvbikgKyByIjpccyokIiwgcykKICAgIGlmIG5vdCBtOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoIk1pc3NpbmcgR2V5c2VyIGNvbmZpZyBzZWN0aW9uOiAiICsgc2VjdGlvbikKICAgIHN0YXJ0ID0gbS5lbmQoKQogICAgbiA9IHJlLnNlYXJjaChyIig/bSleW0EtWmEtejAtOV8tXSs6XHMqJCIsIHNbc3RhcnQ6XSkKICAgIGVuZCA9IHN0YXJ0ICsgbi5zdGFydCgpIGlmIG4gZWxzZSBsZW4ocykKICAgIGJvZHkgPSBzW3N0YXJ0OmVuZF0KICAgIGZvciBrZXksIHZhbHVlIGluIHZhbHVlcy5pdGVtcygpOgogICAgICAgIGxpbmUgPSByZS5jb21waWxlKHIiKD9tKV4gICIgKyByZS5lc2NhcGUoa2V5KSArIHIiOi4qJCIpCiAgICAgICAgcmVwbGFjZW1lbnQgPSAiICAiICsga2V5ICsgIjogIiArIHZhbHVlCiAgICAgICAgaWYgbGluZS5zZWFyY2goYm9keSk6CiAgICAgICAgICAgIGJvZHkgPSBsaW5lLnN1YihyZXBsYWNlbWVudCwgYm9keSwgY291bnQ9MSkKICAgICAgICBlbHNlOgogICAgICAgICAgICBib2R5ID0gIlxuIiArIHJlcGxhY2VtZW50ICsgIlxuIiArIGJvZHkubHN0cmlwKCJcbiIpCiAgICBzID0gc1s6c3RhcnRdICsgYm9keSArIHNbZW5kOl0Kc2V0X3NlY3Rpb24oImJlZHJvY2siLCB7ImFkZHJlc3MiOiAiMTI3LjAuMC4xIiwgInBvcnQiOiAiMTkxMzIifSkKc2V0X3NlY3Rpb24oInJlbW90ZSIsIHsiYWRkcmVzcyI6ICJtYy5mYWtlcGl4ZWwubWUiLCAicG9ydCI6ICIyNTU2NSIsICJhdXRoLXR5cGUiOiAib25saW5lIn0pCnAud3JpdGVfdGV4dChzLCBlbmNvZGluZz0idXRmLTgiKQpQWUNPTkZJRwppZiBbIC1zIGdleXNlci5waWQgXSAmJiBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGlzIGFscmVhZHkgcnVubmluZyAoUElEICQoY2F0IGdleXNlci5waWQpKS4iCiAgZXhpdCAwCmZpCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdGFydGluZyBHZXlzZXIuIExvZ3M6ICRCUklER0VfRElSL2dleXNlci5sb2ciCm5vaHVwIGphdmEgLVhtczY0TSAtWG14Mzg0TSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGdleXNlci5sb2cgMj4mMSA8IC9kZXYvbnVsbCAmCmVjaG8gJCEgPiBnZXlzZXIucGlkCnNsZWVwIDIKaWYgISBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGV4aXRlZC4gTGFzdCBsb2cgbGluZXM6IgogIHRhaWwgLW4gODAgZ2V5c2VyLmxvZyB8fCB0cnVlCiAgcm0gLWYgZ2V5c2VyLnBpZAogIGV4aXQgMQpmaQplY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gU3RhcnRlZC4gSW4gQmVkcm9jayBhZGQgc2VydmVyIDEyNy4wLjAuMSBwb3J0IDE5MTMyLiIKZWNobyAiRm9yIGZpcnN0LXRpbWUgSmF2YSBsb2dpbiwgaW5zcGVjdDogdGFpbCAtZiAkQlJJREdFX0RJUi9nZXlzZXIubG9nIgo="\n        private const val STOP_FAKEPIXEL_SCRIPT_B64 = "c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKaWYgWyAtcyAiJEJSSURHRV9ESVIvZ2V5c2VyLnBpZCIgXTsgdGhlbgogIFBJRD0iJChjYXQgIiRCUklER0VfRElSL2dleXNlci5waWQiKSIKICBraWxsICIkUElEIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgcm0gLWYgIiRCUklER0VfRElSL2dleXNlci5waWQiCmZpCnBraWxsIC1mICdeamF2YS4qR2V5c2VyLVN0YW5kYWxvbmUuamFyJyAyPi9kZXYvbnVsbCB8fCB0cnVlCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdG9wIGNvbW1hbmQgc2VudC4iCg=="'''
+              constants = constants.replace('c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKbWtkaXIgLXAgIiRCUklER0VfRElSIgpjZCAiJEJSSURHRV9ESVIiCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBDaGVja2luZyBUZXJtdXggcnVudGltZS4uLiIKSkFWQV9NQUpPUj0iJChqYXZhIC12ZXJzaW9uIDI+JjEgfCBzZWQgLW4gJzFzLy4qdmVyc2lvbiAiXChbMC05XSpcKS4qL1wxL3AnIHx8IHRydWUpIgppZiBbIC16ICIkSkFWQV9NQUpPUiIgXSB8fCBbICIkSkFWQV9NQUpPUiIgLWx0IDE3IF0gfHwgISBjb21tYW5kIC12IGN1cmwgPi9kZXYvbnVsbCAyPiYxIHx8ICEgY29tbWFuZCAtdiBweXRob24zID4vZGV2L251bGwgMj4mMTsgdGhlbgogIHBrZyB1cGRhdGUgLXkKICBwa2cgaW5zdGFsbCAteSBvcGVuamRrLTE3IGN1cmwgcHl0aG9uCmZpCmlmIFsgISAtcyBHZXlzZXItU3RhbmRhbG9uZS5qYXIgXTsgdGhlbgogIGVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBEb3dubG9hZGluZyBvZmZpY2lhbCBHZXlzZXIgU3RhbmRhbG9uZS4uLiIKICBjdXJsIC0tcmV0cnkgMyAtLXJldHJ5LWRlbGF5IDIgLWZMIFwKICAgICJodHRwczovL2Rvd25sb2FkLmdleXNlcm1jLm9yZy92Mi9wcm9qZWN0cy9nZXlzZXIvdmVyc2lvbnMvbGF0ZXN0L2J1aWxkcy9sYXRlc3QvZG93bmxvYWRzL3N0YW5kYWxvbmUiIFwKICAgIC1vIEdleXNlci1TdGFuZGFsb25lLmphci50bXAKICBtdiBHZXlzZXItU3RhbmRhbG9uZS5qYXIudG1wIEdleXNlci1TdGFuZGFsb25lLmphcgpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIENyZWF0aW5nIGRlZmF1bHQgR2V5c2VyIGNvbmZpZ3VyYXRpb24uLi4iCiAgamF2YSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGZpcnN0LXJ1bi5sb2cgMj4mMSAmCiAgQk9PVF9QSUQ9JCEKICBmb3IgaSBpbiAkKHNlcSAxIDYwKTsgZG8KICAgIFsgLXMgY29uZmlnLnltbCBdICYmIGJyZWFrCiAgICBraWxsIC0wICIkQk9PVF9QSUQiIDI+L2Rldi9udWxsIHx8IGJyZWFrCiAgICBzbGVlcCAxCiAgZG9uZQogIGtpbGwgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQogIHdhaXQgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIEdleXNlciBkaWQgbm90IGNyZWF0ZSBjb25maWcueW1sLiBTZWUgJEJSSURHRV9ESVIvZmlyc3QtcnVuLmxvZyIKICBleGl0IDEKZmkKcHl0aG9uMyAtIDw8J1BZQ09ORklHJwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKaW1wb3J0IHJlCnAgPSBQYXRoKCJjb25maWcueW1sIikKcyA9IHAucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIpCmRlZiBzZXRfc2VjdGlvbihzZWN0aW9uLCB2YWx1ZXMpOgogICAgZ2xvYmFsIHMKICAgIG0gPSByZS5zZWFyY2gociIoP20pXiIgKyByZS5lc2NhcGUoc2VjdGlvbikgKyByIjpccyokIiwgcykKICAgIGlmIG5vdCBtOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoIk1pc3NpbmcgR2V5c2VyIGNvbmZpZyBzZWN0aW9uOiAiICsgc2VjdGlvbikKICAgIHN0YXJ0ID0gbS5lbmQoKQogICAgbiA9IHJlLnNlYXJjaChyIig/bSleW0EtWmEtejAtOV8tXSs6XHMqJCIsIHNbc3RhcnQ6XSkKICAgIGVuZCA9IHN0YXJ0ICsgbi5zdGFydCgpIGlmIG4gZWxzZSBsZW4ocykKICAgIGJvZHkgPSBzW3N0YXJ0OmVuZF0KICAgIGZvciBrZXksIHZhbHVlIGluIHZhbHVlcy5pdGVtcygpOgogICAgICAgIGxpbmUgPSByZS5jb21waWxlKHIiKD9tKV4gICIgKyByZS5lc2NhcGUoa2V5KSArIHIiOi4qJCIpCiAgICAgICAgcmVwbGFjZW1lbnQgPSAiICAiICsga2V5ICsgIjogIiArIHZhbHVlCiAgICAgICAgaWYgbGluZS5zZWFyY2goYm9keSk6CiAgICAgICAgICAgIGJvZHkgPSBsaW5lLnN1YihyZXBsYWNlbWVudCwgYm9keSwgY291bnQ9MSkKICAgICAgICBlbHNlOgogICAgICAgICAgICBib2R5ID0gIlxuIiArIHJlcGxhY2VtZW50ICsgIlxuIiArIGJvZHkubHN0cmlwKCJcbiIpCiAgICBzID0gc1s6c3RhcnRdICsgYm9keSArIHNbZW5kOl0Kc2V0X3NlY3Rpb24oImJlZHJvY2siLCB7ImFkZHJlc3MiOiAiMTI3LjAuMC4xIiwgInBvcnQiOiAiMTkxMzIifSkKc2V0X3NlY3Rpb24oInJlbW90ZSIsIHsiYWRkcmVzcyI6ICJtYy5mYWtlcGl4ZWwubWUiLCAicG9ydCI6ICIyNTU2NSIsICJhdXRoLXR5cGUiOiAib25saW5lIn0pCnAud3JpdGVfdGV4dChzLCBlbmNvZGluZz0idXRmLTgiKQpQWUNPTkZJRwppZiBbIC1zIGdleXNlci5waWQgXSAmJiBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGlzIGFscmVhZHkgcnVubmluZyAoUElEICQoY2F0IGdleXNlci5waWQpKS4iCiAgZXhpdCAwCmZpCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdGFydGluZyBHZXlzZXIuIExvZ3M6ICRCUklER0VfRElSL2dleXNlci5sb2ciCm5vaHVwIGphdmEgLVhtczY0TSAtWG14Mzg0TSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGdleXNlci5sb2cgMj4mMSA8IC9kZXYvbnVsbCAmCmVjaG8gJCEgPiBnZXlzZXIucGlkCnNsZWVwIDIKaWYgISBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGV4aXRlZC4gTGFzdCBsb2cgbGluZXM6IgogIHRhaWwgLW4gODAgZ2V5c2VyLmxvZyB8fCB0cnVlCiAgcm0gLWYgZ2V5c2VyLnBpZAogIGV4aXQgMQpmaQplY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gU3RhcnRlZC4gSW4gQmVkcm9jayBhZGQgc2VydmVyIDEyNy4wLjAuMSBwb3J0IDE5MTMyLiIKZWNobyAiRm9yIGZpcnN0LXRpbWUgSmF2YSBsb2dpbiwgaW5zcGVjdDogdGFpbCAtZiAkQlJJREdFX0RJUi9nZXlzZXIubG9nIgo=', 'START_PLACEHOLDER').replace('c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKaWYgWyAtcyAiJEJSSURHRV9ESVIvZ2V5c2VyLnBpZCIgXTsgdGhlbgogIFBJRD0iJChjYXQgIiRCUklER0VfRElSL2dleXNlci5waWQiKSIKICBraWxsICIkUElEIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgcm0gLWYgIiRCUklER0VfRElSL2dleXNlci5waWQiCmZpCnBraWxsIC1mICdeamF2YS4qR2V5c2VyLVN0YW5kYWxvbmUuamFyJyAyPi9kZXYvbnVsbCB8fCB0cnVlCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdG9wIGNvbW1hbmQgc2VudC4iCg==', 'STOP_PLACEHOLDER')
+              # Filled below by the workflow generator before the Actions run.
+              a = a.replace(companion_marker, companion_marker + constants, 1)
+              methods = r'''    /** Called by the Fakepixel native mod through the preloader JNI bridge. */
+              fun startFakepixelBridge() {
+                  runOnUiThread {
+                      val script = String(android.util.Base64.decode(START_FAKEPIXEL_SCRIPT_B64, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                      dispatchFakepixelTermuxCommand(script, "Fakepixel Bridge start", "Installs and starts Geyser Standalone in Termux")
+                  }
+              }
+
+              /** Called by the Fakepixel native mod when its toggle is disabled. */
+              fun stopFakepixelBridge() {
+                  runOnUiThread {
+                      val script = String(android.util.Base64.decode(STOP_FAKEPIXEL_SCRIPT_B64, android.util.Base64.DEFAULT), Charsets.UTF_8)
+                      dispatchFakepixelTermuxCommand(script, "Fakepixel Bridge stop", "Stops the local Geyser Standalone process")
+                  }
+              }
+
+              private fun dispatchFakepixelTermuxCommand(script: String, label: String, description: String) {
+                  try {
+                      val command = android.content.Intent().apply {
+                          setClassName("com.termux", "com.termux.app.RunCommandService")
+                          action = "com.termux.RUN_COMMAND"
+                          putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
+                          putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", script))
+                          putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home")
+                          putExtra("com.termux.RUN_COMMAND_BACKGROUND", true)
+                          putExtra("com.termux.RUN_COMMAND_COMMAND_LABEL", label)
+                          putExtra("com.termux.RUN_COMMAND_COMMAND_DESCRIPTION", description)
+                      }
+                      startService(command)
+                      android.widget.Toast.makeText(this, "$label requested. Check Termux / .fakepixel-bridge/geyser.log for status.", android.widget.Toast.LENGTH_LONG).show()
+                  } catch (error: Exception) {
+                      android.widget.Toast.makeText(this, "Could not contact Termux: ${error.message ?: error.javaClass.simpleName}. Install Termux and grant RUN_COMMAND permission.", android.widget.Toast.LENGTH_LONG).show()
+                  }
+              }
+
+          '''
+              a = a.replace(marker, methods + marker, 1)
+          # Replace placeholders with the generated, shell-safe script payloads.
+          a = a.replace('START_PLACEHOLDER', 'c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKbWtkaXIgLXAgIiRCUklER0VfRElSIgpjZCAiJEJSSURHRV9ESVIiCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBDaGVja2luZyBUZXJtdXggcnVudGltZS4uLiIKSkFWQV9NQUpPUj0iJChqYXZhIC12ZXJzaW9uIDI+JjEgfCBzZWQgLW4gJzFzLy4qdmVyc2lvbiAiXChbMC05XSpcKS4qL1wxL3AnIHx8IHRydWUpIgppZiBbIC16ICIkSkFWQV9NQUpPUiIgXSB8fCBbICIkSkFWQV9NQUpPUiIgLWx0IDE3IF0gfHwgISBjb21tYW5kIC12IGN1cmwgPi9kZXYvbnVsbCAyPiYxIHx8ICEgY29tbWFuZCAtdiBweXRob24zID4vZGV2L251bGwgMj4mMTsgdGhlbgogIHBrZyB1cGRhdGUgLXkKICBwa2cgaW5zdGFsbCAteSBvcGVuamRrLTE3IGN1cmwgcHl0aG9uCmZpCmlmIFsgISAtcyBHZXlzZXItU3RhbmRhbG9uZS5qYXIgXTsgdGhlbgogIGVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBEb3dubG9hZGluZyBvZmZpY2lhbCBHZXlzZXIgU3RhbmRhbG9uZS4uLiIKICBjdXJsIC0tcmV0cnkgMyAtLXJldHJ5LWRlbGF5IDIgLWZMIFwKICAgICJodHRwczovL2Rvd25sb2FkLmdleXNlcm1jLm9yZy92Mi9wcm9qZWN0cy9nZXlzZXIvdmVyc2lvbnMvbGF0ZXN0L2J1aWxkcy9sYXRlc3QvZG93bmxvYWRzL3N0YW5kYWxvbmUiIFwKICAgIC1vIEdleXNlci1TdGFuZGFsb25lLmphci50bXAKICBtdiBHZXlzZXItU3RhbmRhbG9uZS5qYXIudG1wIEdleXNlci1TdGFuZGFsb25lLmphcgpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIENyZWF0aW5nIGRlZmF1bHQgR2V5c2VyIGNvbmZpZ3VyYXRpb24uLi4iCiAgamF2YSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGZpcnN0LXJ1bi5sb2cgMj4mMSAmCiAgQk9PVF9QSUQ9JCEKICBmb3IgaSBpbiAkKHNlcSAxIDYwKTsgZG8KICAgIFsgLXMgY29uZmlnLnltbCBdICYmIGJyZWFrCiAgICBraWxsIC0wICIkQk9PVF9QSUQiIDI+L2Rldi9udWxsIHx8IGJyZWFrCiAgICBzbGVlcCAxCiAgZG9uZQogIGtpbGwgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQogIHdhaXQgIiRCT09UX1BJRCIgMj4vZGV2L251bGwgfHwgdHJ1ZQpmaQppZiBbICEgLXMgY29uZmlnLnltbCBdOyB0aGVuCiAgZWNobyAiW0Zha2VwaXhlbCBCcmlkZ2VdIEdleXNlciBkaWQgbm90IGNyZWF0ZSBjb25maWcueW1sLiBTZWUgJEJSSURHRV9ESVIvZmlyc3QtcnVuLmxvZyIKICBleGl0IDEKZmkKcHl0aG9uMyAtIDw8J1BZQ09ORklHJwpmcm9tIHBhdGhsaWIgaW1wb3J0IFBhdGgKaW1wb3J0IHJlCnAgPSBQYXRoKCJjb25maWcueW1sIikKcyA9IHAucmVhZF90ZXh0KGVuY29kaW5nPSJ1dGYtOCIpCmRlZiBzZXRfc2VjdGlvbihzZWN0aW9uLCB2YWx1ZXMpOgogICAgZ2xvYmFsIHMKICAgIG0gPSByZS5zZWFyY2gociIoP20pXiIgKyByZS5lc2NhcGUoc2VjdGlvbikgKyByIjpccyokIiwgcykKICAgIGlmIG5vdCBtOgogICAgICAgIHJhaXNlIFN5c3RlbUV4aXQoIk1pc3NpbmcgR2V5c2VyIGNvbmZpZyBzZWN0aW9uOiAiICsgc2VjdGlvbikKICAgIHN0YXJ0ID0gbS5lbmQoKQogICAgbiA9IHJlLnNlYXJjaChyIig/bSleW0EtWmEtejAtOV8tXSs6XHMqJCIsIHNbc3RhcnQ6XSkKICAgIGVuZCA9IHN0YXJ0ICsgbi5zdGFydCgpIGlmIG4gZWxzZSBsZW4ocykKICAgIGJvZHkgPSBzW3N0YXJ0OmVuZF0KICAgIGZvciBrZXksIHZhbHVlIGluIHZhbHVlcy5pdGVtcygpOgogICAgICAgIGxpbmUgPSByZS5jb21waWxlKHIiKD9tKV4gICIgKyByZS5lc2NhcGUoa2V5KSArIHIiOi4qJCIpCiAgICAgICAgcmVwbGFjZW1lbnQgPSAiICAiICsga2V5ICsgIjogIiArIHZhbHVlCiAgICAgICAgaWYgbGluZS5zZWFyY2goYm9keSk6CiAgICAgICAgICAgIGJvZHkgPSBsaW5lLnN1YihyZXBsYWNlbWVudCwgYm9keSwgY291bnQ9MSkKICAgICAgICBlbHNlOgogICAgICAgICAgICBib2R5ID0gIlxuIiArIHJlcGxhY2VtZW50ICsgIlxuIiArIGJvZHkubHN0cmlwKCJcbiIpCiAgICBzID0gc1s6c3RhcnRdICsgYm9keSArIHNbZW5kOl0Kc2V0X3NlY3Rpb24oImJlZHJvY2siLCB7ImFkZHJlc3MiOiAiMTI3LjAuMC4xIiwgInBvcnQiOiAiMTkxMzIifSkKc2V0X3NlY3Rpb24oInJlbW90ZSIsIHsiYWRkcmVzcyI6ICJtYy5mYWtlcGl4ZWwubWUiLCAicG9ydCI6ICIyNTU2NSIsICJhdXRoLXR5cGUiOiAib25saW5lIn0pCnAud3JpdGVfdGV4dChzLCBlbmNvZGluZz0idXRmLTgiKQpQWUNPTkZJRwppZiBbIC1zIGdleXNlci5waWQgXSAmJiBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGlzIGFscmVhZHkgcnVubmluZyAoUElEICQoY2F0IGdleXNlci5waWQpKS4iCiAgZXhpdCAwCmZpCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdGFydGluZyBHZXlzZXIuIExvZ3M6ICRCUklER0VfRElSL2dleXNlci5sb2ciCm5vaHVwIGphdmEgLVhtczY0TSAtWG14Mzg0TSAtamFyIEdleXNlci1TdGFuZGFsb25lLmphciA+IGdleXNlci5sb2cgMj4mMSA8IC9kZXYvbnVsbCAmCmVjaG8gJCEgPiBnZXlzZXIucGlkCnNsZWVwIDIKaWYgISBraWxsIC0wICIkKGNhdCBnZXlzZXIucGlkKSIgMj4vZGV2L251bGw7IHRoZW4KICBlY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gR2V5c2VyIGV4aXRlZC4gTGFzdCBsb2cgbGluZXM6IgogIHRhaWwgLW4gODAgZ2V5c2VyLmxvZyB8fCB0cnVlCiAgcm0gLWYgZ2V5c2VyLnBpZAogIGV4aXQgMQpmaQplY2hvICJbRmFrZXBpeGVsIEJyaWRnZV0gU3RhcnRlZC4gSW4gQmVkcm9jayBhZGQgc2VydmVyIDEyNy4wLjAuMSBwb3J0IDE5MTMyLiIKZWNobyAiRm9yIGZpcnN0LXRpbWUgSmF2YSBsb2dpbiwgaW5zcGVjdDogdGFpbCAtZiAkQlJJREdFX0RJUi9nZXlzZXIubG9nIgo=').replace('STOP_PLACEHOLDER', 'c2V0IC1ldQpCUklER0VfRElSPSIkSE9NRS8uZmFrZXBpeGVsLWJyaWRnZSIKaWYgWyAtcyAiJEJSSURHRV9ESVIvZ2V5c2VyLnBpZCIgXTsgdGhlbgogIFBJRD0iJChjYXQgIiRCUklER0VfRElSL2dleXNlci5waWQiKSIKICBraWxsICIkUElEIiAyPi9kZXYvbnVsbCB8fCB0cnVlCiAgcm0gLWYgIiRCUklER0VfRElSL2dleXNlci5waWQiCmZpCnBraWxsIC1mICdeamF2YS4qR2V5c2VyLVN0YW5kYWxvbmUuamFyJyAyPi9kZXYvbnVsbCB8fCB0cnVlCmVjaG8gIltGYWtlcGl4ZWwgQnJpZGdlXSBTdG9wIGNvbW1hbmQgc2VudC4iCg==')
+          activity.write_text(a)
+          PY
+
+      - name: Generate ARMv7 native mod source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p fakepixel-bridge/mod/src package/fakepixel-bridge
+          cat > fakepixel-bridge/mod/CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.22)
+          project(fakepixel_bridge LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          if(NOT ANDROID)
+            message(FATAL_ERROR "Fakepixel Bridge is an Android native mod")
+          endif()
+          if(NOT DEFINED PRELOADER_ANDROID_ROOT OR NOT EXISTS "${PRELOADER_ANDROID_ROOT}/include/pl/Mod.hpp")
+            message(FATAL_ERROR "PRELOADER_ANDROID_ROOT must point at LeviLauncher's preloader submodule")
+          endif()
+          add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+          add_library(fakepixel_bridge SHARED src/FakepixelBridge.cpp)
+          set_target_properties(fakepixel_bridge PROPERTIES OUTPUT_NAME "fakepixel_bridge")
+          target_include_directories(fakepixel_bridge PRIVATE "${PRELOADER_ANDROID_ROOT}/include" "${PRELOADER_ANDROID_ROOT}/src")
+          target_link_libraries(fakepixel_bridge PRIVATE preloader)
+          find_library(ANDROID_LOG_LIB log)
+          if(ANDROID_LOG_LIB)
+            target_link_libraries(fakepixel_bridge PRIVATE "${ANDROID_LOG_LIB}")
+          endif()
+          target_compile_options(fakepixel_bridge PRIVATE -Wall -Wextra -Wpedantic)
+          CMAKE
+          cat > fakepixel-bridge/mod/src/FakepixelBridge.cpp <<'CPP'
+          #include <pl/Mod.hpp>
+          #include <pl/ModMenu.hpp>
+          #include <pl/runtime/JavaRuntime.h>
+          #include <string>
+          #include <string_view>
+
+          namespace {
+          constexpr std::string_view kModuleId = "fakepixel_bridge.main";
+
+          class FakepixelBridgeMod {
+          public:
+              static FakepixelBridgeMod& instance() {
+                  static FakepixelBridgeMod value;
+                  return value;
+              }
+              bool load() { return true; }
+              bool enable() {
+                  auto* current = ll::mod::NativeMod::current();
+                  if (!current) return false;
+                  const bool registered = pl::modmenu::ModuleBuilder(std::string(kModuleId), "Fakepixel Bridge")
+                      .modId(current->getId())
+                      .description("Start or stop the local Geyser gateway for Fakepixel Java Edition. Requires Termux setup.")
+                      .defaultEnabled(false)
+                      .onToggle([](std::string_view, bool enabled) {
+                          pl::runtime::CallActivityVoidMethod(enabled ? "startFakepixelBridge" : "stopFakepixelBridge");
+                      })
+                      .registerModule();
+                  current->getLogger().info("Fakepixel Bridge module registration: {}", registered ? "success" : "failed");
+                  return registered;
+              }
+              bool disable() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  pl::runtime::CallActivityVoidMethod("stopFakepixelBridge");
+                  return true;
+              }
+              bool unload() {
+                  pl::modmenu::unregisterModule(kModuleId);
+                  pl::runtime::CallActivityVoidMethod("stopFakepixelBridge");
+                  return true;
+              }
+          };
+          } // namespace
+
+          PL_REGISTER_MOD(FakepixelBridgeMod, FakepixelBridgeMod::instance())
+          CPP
+          cat > fakepixel-bridge/mod/manifest.json <<'JSON'
+          {
+            "type": "preload-native",
+            "name": "Fakepixel Bridge",
+            "author": "mynameisgoodlen",
+            "version": "1.0.0-build2",
+            "entry": "libfakepixel_bridge.so",
+            "minecraft_versions": []
+          }
+          JSON
+
+      - name: Compile ARMv7 mod and package .levipack
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_PATH="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$ANDROID_HOME/ndk/28.2.13676358}}"
+          export ANDROID_NDK_HOME="$NDK_PATH"
+          cmake -S fakepixel-bridge/mod -B build/fakepixel-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DPRELOADER_ANDROID_ROOT="$GITHUB_WORKSPACE/app/src/main/cpp/preloader"
+          cmake --build build/fakepixel-armv7 --target fakepixel_bridge --parallel 2
+          LIB="$(find build/fakepixel-armv7 -name libfakepixel_bridge.so -type f | head -n 1)"
+          test -n "$LIB" && test -s "$LIB"
+          mkdir -p package/fakepixel-bridge
+          cp fakepixel-bridge/mod/manifest.json package/fakepixel-bridge/manifest.json
+          cp "$LIB" package/fakepixel-bridge/libfakepixel_bridge.so
+          readelf -h package/fakepixel-bridge/libfakepixel_bridge.so | grep -q 'ARM'
+          readelf -d package/fakepixel-bridge/libfakepixel_bridge.so | grep -q 'libpreloader.so'
+          readelf --dyn-syms package/fakepixel-bridge/libfakepixel_bridge.so | grep -q 'PLGetModRegistration'
+          (cd package/fakepixel-bridge && zip -9 -r ../Fakepixel-Bridge-ARMv7.levipack .)
+
+      - name: Restrict debug APK build to ARMv7 and build
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p = Path('app/build.gradle')
+          s = p.read_text()
+          s = re.sub(
+              r"abiFilters\s+['\"]arm64-v8a['\"]\s*,\s*['\"]armeabi-v7a['\"]",
+              "abiFilters 'armeabi-v7a'",
+              s,
+          )
+          s = re.sub(
+              r"include\s+['\"]arm64-v8a['\"]\s*,\s*['\"]armeabi-v7a['\"]",
+              "include 'armeabi-v7a'",
+              s,
+          )
+          if 'armeabi-v7a' not in s:
+              raise SystemExit('The selected launcher source does not expose an ARMv7 ABI in app/build.gradle')
+          p.write_text(s)
+          PY
+          chmod +x ./gradlew
+          ./gradlew --no-daemon assembleDebug
+          ls -lh app/build/outputs/apk/debug/*.apk
+
+      - name: Verify and collect ARMv7 APK and mod artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_SOURCE=""
+          while IFS= read -r candidate; do
+            if unzip -l "$candidate" | grep -q 'lib/armeabi-v7a/libpreloader.so'; then
+              APK_SOURCE="$candidate"
+              break
+            fi
+          done < <(find app/build/outputs/apk/debug -type f -name '*.apk' | sort)
+
+          if [ -z "$APK_SOURCE" ]; then
+            echo "No debug APK containing lib/armeabi-v7a/libpreloader.so was produced. APK files found:"
+            find app/build/outputs/apk -type f -name '*.apk' -print || true
+            exit 1
+          fi
+
+          cp "$APK_SOURCE" package/Fakepixel-Bridge-ARMv7.apk
+          test -s package/Fakepixel-Bridge-ARMv7.apk
+          unzip -l package/Fakepixel-Bridge-ARMv7.apk | grep -q 'lib/armeabi-v7a/libpreloader.so'
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump permissions package/Fakepixel-Bridge-ARMv7.apk | grep -q 'com.termux.permission.RUN_COMMAND'
+          test -s package/Fakepixel-Bridge-ARMv7.levipack
+          echo "Verified ARMv7 APK copied from: $APK_SOURCE"
+          echo "Verified native mod: package/Fakepixel-Bridge-ARMv7.levipack"
+
+      - name: Upload Fakepixel Bridge artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fakepixel-Bridge-ARMv7-build-2
+          if-no-files-found: error
+          path: |
+            package/Fakepixel-Bridge-ARMv7.levipack
+            package/Fakepixel-Bridge-ARMv7.apk
+
+      - name: Write phone setup notes
+        if: always()
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Fakepixel Bridge build 2
+
+          - Install the ARMv7 debug APK, then import `Fakepixel-Bridge-ARMv7.levipack` from LeviLauncher's Mods screen.
+          - Install Termux from F-Droid or the official Termux GitHub releases and open it once.
+          - In `~/.termux/termux.properties`, set `allow-external-apps=true`, then run `termux-reload-settings`.
+          - In Android Settings, grant LeviLauncher the **Run commands in Termux environment** (`com.termux.permission.RUN_COMMAND`) permission.
+          - Enable the **Fakepixel Bridge** module. First launch installs OpenJDK 17 and downloads Geyser Standalone.
+          - In Bedrock, add a server with address `127.0.0.1` and port `19132`.
+          - For Java authentication / diagnostics, open Termux and run `tail -f ~/.fakepixel-bridge/geyser.log`.
+          - Disable the module to stop Geyser.
+
+          **Account note:** Geyser uses Java `online` authentication. You must complete Geyser’s Java-account login/linking when prompted; a Bedrock account alone does not provide Java authentication. Fakepixel may also apply its own account and anti-cheat rules.
+          SUMMARY
