@@ -1,0 +1,1014 @@
+name: Build MiniBrowser (ARMv7 levipack)
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-mini-browser.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Write the mod source
+        run: |
+          set -euo pipefail
+          mkdir -p native tools test java/org/levi/minibrowser
+          cat > 'manifest.json' <<'MOD_EOF'
+          {
+            "type": "preload-native",
+            "name": "MiniBrowser",
+            "author": "mynameisgoodlen",
+            "version": "1.0.0",
+            "entry": "libminibrowser.so"
+          }
+          MOD_EOF
+          cat > 'native/mini_browser.c' <<'MOD_EOF'
+          /*
+           * LeviLauncher preload-native mod. Uses the preloader's plain C entry points
+           * (PLMod_Load/Enable/Disable/Unload), so no Preloader SDK or C++ ABI match is needed.
+           * It loads the embedded DEX from memory and calls MiniBrowser.start()/stop().
+           */
+          #include <android/log.h>
+          #include <jni.h>
+          #include <stdbool.h>
+          #include <stddef.h>
+
+          #include "dex_blob.h" /* generated: kDex[] */
+
+          #define EXPORT __attribute__((visibility("default")))
+          #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MiniBrowser", __VA_ARGS__)
+
+          static JavaVM *g_vm;
+          static jclass g_class; /* global reference to org.levi.minibrowser.MiniBrowser */
+
+          static bool failed(JNIEnv *env, const char *step) {
+              if (!(*env)->ExceptionCheck(env)) return false;
+              LOGE("Java exception while %s", step);
+              (*env)->ExceptionDescribe(env);
+              (*env)->ExceptionClear(env);
+              return true;
+          }
+
+          static bool load_class(JNIEnv *env) {
+              if (g_class) return true;
+              if ((*env)->PushLocalFrame(env, 16) != 0) {
+                  failed(env, "reserving references");
+                  return false;
+              }
+              do {
+                  jclass loader_class = (*env)->FindClass(env, "java/lang/ClassLoader");
+                  if (failed(env, "finding ClassLoader")) break;
+                  jmethodID get_system = (*env)->GetStaticMethodID(env, loader_class,
+                          "getSystemClassLoader", "()Ljava/lang/ClassLoader;");
+                  if (failed(env, "finding getSystemClassLoader")) break;
+                  jmethodID load = (*env)->GetMethodID(env, loader_class,
+                          "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
+                  if (failed(env, "finding loadClass")) break;
+                  jobject parent = (*env)->CallStaticObjectMethod(env, loader_class, get_system);
+                  if (failed(env, "getting the parent loader")) break;
+
+                  jclass dex_class = (*env)->FindClass(env, "dalvik/system/InMemoryDexClassLoader");
+                  if (failed(env, "finding InMemoryDexClassLoader")) break;
+                  jmethodID ctor = (*env)->GetMethodID(env, dex_class, "<init>",
+                          "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V");
+                  if (failed(env, "finding its constructor")) break;
+                  jobject buffer = (*env)->NewDirectByteBuffer(env, (void *) kDex, (jlong) sizeof(kDex));
+                  if (failed(env, "wrapping the DEX") || !buffer) break;
+                  jobject loader = (*env)->NewObject(env, dex_class, ctor, buffer, parent);
+                  if (failed(env, "creating the DEX loader") || !loader) break;
+
+                  jstring name = (*env)->NewStringUTF(env, "org.levi.minibrowser.MiniBrowser");
+                  if (failed(env, "creating the class name")) break;
+                  jobject found = (*env)->CallObjectMethod(env, loader, load, name);
+                  if (failed(env, "loading MiniBrowser") || !found) break;
+                  g_class = (jclass) (*env)->NewGlobalRef(env, found);
+              } while (0);
+              (*env)->PopLocalFrame(env, NULL);
+              return g_class != NULL;
+          }
+
+          /* Calls a static void method on MiniBrowser, attaching the thread if needed. */
+          static bool call_browser(const char *method) {
+              if (!g_vm) return false;
+              JNIEnv *env = NULL;
+              bool attached = false;
+              jint state = (*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6);
+              if (state == JNI_EDETACHED) {
+                  if ((*g_vm)->AttachCurrentThread(g_vm, (void *) &env, NULL) != JNI_OK) return false;
+                  attached = true;
+              } else if (state != JNI_OK) {
+                  return false;
+              }
+
+              bool ok = false;
+              if (load_class(env)) {
+                  jmethodID id = (*env)->GetStaticMethodID(env, g_class, method, "()V");
+                  if (!failed(env, method)) {
+                      (*env)->CallStaticVoidMethod(env, g_class, id);
+                      ok = !failed(env, method);
+                  }
+              }
+              if (attached) (*g_vm)->DetachCurrentThread(g_vm);
+              return ok;
+          }
+
+          EXPORT bool PLMod_Load(JavaVM *vm, const void *mod_info) {
+              (void) mod_info;
+              g_vm = vm;
+              return vm != NULL;
+          }
+
+          EXPORT bool PLMod_Enable(void) {
+              return call_browser("start");
+          }
+
+          EXPORT bool PLMod_Disable(void) {
+              return !g_class || call_browser("stop");
+          }
+
+          EXPORT bool PLMod_Unload(void) {
+              if (!g_class) return true;
+              bool ok = call_browser("stop");
+              JNIEnv *env = NULL;
+              if ((*g_vm)->GetEnv(g_vm, (void **) &env, JNI_VERSION_1_6) == JNI_OK) {
+                  (*env)->DeleteGlobalRef(env, g_class);
+                  g_class = NULL;
+              }
+              return ok;
+          }
+          MOD_EOF
+          cat > 'tools/embed_dex.py' <<'MOD_EOF'
+          import sys
+
+          data = open(sys.argv[1], "rb").read()
+          if data[:4] != b"dex\n":
+              sys.exit("not a DEX file: " + sys.argv[1])
+          rows = (",".join(str(b) for b in data[i:i + 20]) for i in range(0, len(data), 20))
+          with open(sys.argv[2], "w") as out:
+              out.write("static const unsigned char kDex[] = {\n" + ",\n".join(rows) + "\n};\n")
+          print("embedded", len(data), "bytes of DEX")
+          MOD_EOF
+          cat > 'java/org/levi/minibrowser/Geometry.java' <<'MOD_EOF'
+          package org.levi.minibrowser;
+
+          /** Pure size/position limits for the floating window. No Android imports, so it is unit tested. */
+          final class Geometry {
+              static final int MAX_WIDTH_PERCENT = 92;
+              static final int MAX_HEIGHT_PERCENT = 90;
+
+              private Geometry() {}
+
+              static int clamp(int value, int low, int high) {
+                  return Math.max(low, Math.min(high, value));
+              }
+
+              /** Window size limited to [min, percent of screen]. The screen limit wins on tiny screens. */
+              static int fitSize(int wanted, int min, int screen, int percent) {
+                  int max = screen * percent / 100;
+                  return clamp(wanted, Math.min(min, max), max);
+              }
+
+              /** Top-left position that keeps the whole window on screen. */
+              static int fitPosition(int wanted, int size, int screen) {
+                  return clamp(wanted, 0, Math.max(0, screen - size));
+              }
+          }
+          MOD_EOF
+          cat > 'java/org/levi/minibrowser/Urls.java' <<'MOD_EOF'
+          package org.levi.minibrowser;
+
+          import java.io.UnsupportedEncodingException;
+          import java.net.URLEncoder;
+          import java.util.Locale;
+          import java.util.regex.Pattern;
+
+          /** Turns address-bar text into a URL. No Android imports, so it is unit tested. */
+          final class Urls {
+              static final String HOME = "https://www.google.com";
+
+              private static final Pattern HOST = Pattern.compile(
+                      "(localhost|([A-Za-z0-9-]+\\.)+[A-Za-z][A-Za-z0-9-]+|(\\d{1,3}\\.){3}\\d{1,3})(:\\d{1,5})?");
+
+              private Urls() {}
+
+              static boolean isWeb(String url) {
+                  if (url == null) return false;
+                  String lower = url.toLowerCase(Locale.ROOT);
+                  return lower.startsWith("https://") || lower.startsWith("http://");
+              }
+
+              static String normalize(String input) {
+                  String text = input == null ? "" : input.trim();
+                  if (text.length() == 0) return HOME;
+                  if (isWeb(text)) return text;
+                  if (text.indexOf(' ') < 0 && HOST.matcher(text.split("[/?#]", 2)[0]).matches()) {
+                      return "https://" + text;
+                  }
+                  try {
+                      return "https://www.google.com/search?q=" + URLEncoder.encode(text, "UTF-8");
+                  } catch (UnsupportedEncodingException impossible) {
+                      return HOME;
+                  }
+              }
+          }
+          MOD_EOF
+          cat > 'java/org/levi/minibrowser/MiniBrowser.java' <<'MOD_EOF'
+          package org.levi.minibrowser;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.graphics.drawable.GradientDrawable;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.text.InputType;
+          import android.util.Log;
+          import android.view.Gravity;
+          import android.view.KeyEvent;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.ViewConfiguration;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.InputMethodManager;
+          import android.webkit.CookieManager;
+          import android.webkit.RenderProcessGoneDetail;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.EditText;
+          import android.widget.FrameLayout;
+          import android.widget.LinearLayout;
+          import android.widget.ProgressBar;
+          import android.widget.TextView;
+          import android.widget.Toast;
+
+          import java.lang.reflect.Field;
+          import java.util.Map;
+
+          /**
+           * Floating ON/OFF button plus a movable, resizable browser window over the Minecraft activity.
+           * Both are separate windows of the activity, so they draw above every game screen (menus
+           * included) and their touches never reach the game. Everything here runs on the Android main thread.
+           */
+          public final class MiniBrowser implements Application.ActivityLifecycleCallbacks {
+              private static final String TAG = "MiniBrowser";
+              private static final String PREFS = "levi_mini_browser";
+              private static final Handler MAIN = new Handler(Looper.getMainLooper());
+              private static MiniBrowser sInstance;
+
+              private Application app;
+              private Activity activity;
+              private WindowManager windows;
+              private float density;
+
+              private TextView bubble;
+              private WindowManager.LayoutParams bubbleParams;
+
+              private BrowserRoot root;
+              private WindowManager.LayoutParams rootParams;
+              private WebView web;
+              private EditText address;
+              private ProgressBar progress;
+              private TextView bigButton;
+              private boolean shown;
+              private boolean big;
+              private int normalX, normalY, normalWidth, normalHeight;
+
+              private boolean stopped;
+              private boolean announced;
+
+              private MiniBrowser() {}
+
+              /** Called from native code when the mod is enabled. */
+              public static void start() {
+                  onMain(new Runnable() {
+                      @Override public void run() {
+                          if (sInstance != null) return;
+                          try {
+                              MiniBrowser instance = new MiniBrowser();
+                              instance.begin();
+                              sInstance = instance;
+                          } catch (Throwable error) {
+                              Log.e(TAG, "start failed", error);
+                          }
+                      }
+                  });
+              }
+
+              /** Called from native code when the mod is disabled or unloaded. */
+              public static void stop() {
+                  onMain(new Runnable() {
+                      @Override public void run() {
+                          if (sInstance == null) return;
+                          try {
+                              sInstance.end();
+                          } catch (Throwable error) {
+                              Log.e(TAG, "stop failed", error);
+                          }
+                          sInstance = null;
+                      }
+                  });
+              }
+
+              private static void onMain(Runnable task) {
+                  if (Looper.myLooper() == Looper.getMainLooper()) task.run();
+                  else MAIN.post(task);
+              }
+
+              // ---------------------------------------------------------------- lifecycle
+
+              private void begin() throws Exception {
+                  Class<?> threadClass = Class.forName("android.app.ActivityThread");
+                  app = (Application) threadClass.getMethod("currentApplication").invoke(null);
+                  app.registerActivityLifecycleCallbacks(this);
+                  // Normally the game activity is still in onCreate and onActivityResumed follows.
+                  // This second path covers a launcher that enables mods after the activity resumed.
+                  MAIN.postDelayed(new Runnable() {
+                      @Override public void run() {
+                          if (!stopped && activity == null) {
+                              Activity running = findGameActivity();
+                              if (running != null) adopt(running);
+                          }
+                      }
+                  }, 3000L);
+                  Log.i(TAG, "started");
+              }
+
+              private void end() {
+                  stopped = true;
+                  app.unregisterActivityLifecycleCallbacks(this);
+                  release();
+                  Log.i(TAG, "stopped");
+              }
+
+              private static boolean isGame(Activity candidate) {
+                  return candidate.getClass().getName().endsWith("MinecraftActivity");
+              }
+
+              private static Activity findGameActivity() {
+                  try {
+                      Class<?> threadClass = Class.forName("android.app.ActivityThread");
+                      Object thread = threadClass.getMethod("currentActivityThread").invoke(null);
+                      Field activities = threadClass.getDeclaredField("mActivities");
+                      activities.setAccessible(true);
+                      for (Object record : ((Map<?, ?>) activities.get(thread)).values()) {
+                          Field field = record.getClass().getDeclaredField("activity");
+                          field.setAccessible(true);
+                          Activity candidate = (Activity) field.get(record);
+                          if (candidate != null && isGame(candidate) && !candidate.isFinishing()) return candidate;
+                      }
+                  } catch (Throwable error) {
+                      Log.w(TAG, "activity lookup failed", error);
+                  }
+                  return null;
+              }
+
+              private void adopt(Activity next) {
+                  if (activity != next) {
+                      release();
+                      activity = next;
+                      windows = next.getWindowManager();
+                      density = next.getResources().getDisplayMetrics().density;
+                  }
+                  attachBubble(next, 0);
+              }
+
+              /** The activity has no window token until shortly after onResume, so retry until it does. */
+              private void attachBubble(final Activity target, final int attempt) {
+                  if (stopped || activity != target || bubble != null || target.isFinishing()) return;
+                  View decor = target.getWindow().getDecorView();
+                  if (decor.getWindowToken() == null || decor.getWidth() == 0) {
+                      if (attempt < 300) {
+                          MAIN.postDelayed(new Runnable() {
+                              @Override public void run() {
+                                  attachBubble(target, attempt + 1);
+                              }
+                          }, 200L);
+                      }
+                      return;
+                  }
+                  try {
+                      createBubble();
+                      if (!announced) {
+                          announced = true;
+                          Toast.makeText(target, "MiniBrowser ready: tap WEB", Toast.LENGTH_SHORT).show();
+                      }
+                  } catch (Throwable error) {
+                      Log.e(TAG, "cannot add button", error);
+                      bubble = null;
+                  }
+              }
+
+              private void release() {
+                  closeBrowser();
+                  if (bubble != null) {
+                      removeWindow(bubble);
+                      bubble = null;
+                  }
+                  activity = null;
+                  windows = null;
+              }
+
+              @Override public void onActivityResumed(Activity resumed) {
+                  if (!isGame(resumed)) return;
+                  adopt(resumed);
+                  if (shown && web != null) web.onResume();
+              }
+
+              @Override public void onActivityPaused(Activity paused) {
+                  if (paused != activity) return;
+                  if (web != null) web.onPause();
+                  if (paused.isFinishing()) release();
+              }
+
+              @Override public void onActivityDestroyed(Activity destroyed) {
+                  if (destroyed == activity) release();
+              }
+
+              @Override public void onActivityCreated(Activity a, Bundle state) {}
+              @Override public void onActivityStarted(Activity a) {}
+              @Override public void onActivityStopped(Activity a) {}
+              @Override public void onActivitySaveInstanceState(Activity a, Bundle state) {}
+
+              // ---------------------------------------------------------------- ON/OFF button
+
+              private void createBubble() {
+                  bubble = label("", 11);
+                  bubble.setAlpha(0.85f);
+                  int size = dp(48);
+                  bubbleParams = windowParams(size, size, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                  SharedPreferences prefs = prefs();
+                  bubbleParams.x = Geometry.fitPosition(
+                          prefs.getInt("bubbleX", screenWidth() - size - dp(8)), size, screenWidth());
+                  bubbleParams.y = Geometry.fitPosition(
+                          prefs.getInt("bubbleY", screenHeight() / 3), size, screenHeight());
+                  bubble.setOnTouchListener(new View.OnTouchListener() {
+                      private final int slop = ViewConfiguration.get(activity).getScaledTouchSlop();
+                      private float downX, downY;
+                      private int startX, startY;
+                      private boolean dragging;
+
+                      @Override public boolean onTouch(View view, MotionEvent event) {
+                          if (bubble == null) return true;
+                          switch (event.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  downX = event.getRawX();
+                                  downY = event.getRawY();
+                                  startX = bubbleParams.x;
+                                  startY = bubbleParams.y;
+                                  dragging = false;
+                                  return true;
+                              case MotionEvent.ACTION_MOVE:
+                                  float dx = event.getRawX() - downX;
+                                  float dy = event.getRawY() - downY;
+                                  if (Math.abs(dx) > slop || Math.abs(dy) > slop) dragging = true;
+                                  if (dragging) {
+                                      bubbleParams.x = Geometry.fitPosition(
+                                              startX + (int) dx, bubbleParams.width, screenWidth());
+                                      bubbleParams.y = Geometry.fitPosition(
+                                              startY + (int) dy, bubbleParams.height, screenHeight());
+                                      windows.updateViewLayout(bubble, bubbleParams);
+                                  }
+                                  return true;
+                              case MotionEvent.ACTION_UP:
+                                  if (dragging) {
+                                      prefs().edit().putInt("bubbleX", bubbleParams.x)
+                                              .putInt("bubbleY", bubbleParams.y).apply();
+                                  } else if (shown) {
+                                      hideBrowser();
+                                  } else {
+                                      showBrowser();
+                                  }
+                                  return true;
+                              default:
+                                  return true;
+                          }
+                      }
+                  });
+                  paintBubble();
+                  windows.addView(bubble, bubbleParams);
+              }
+
+              private void paintBubble() {
+                  if (bubble == null) return;
+                  bubble.setText(shown ? "WEB\nON" : "WEB\nOFF");
+                  bubble.setBackground(box(shown ? Color.rgb(27, 140, 80) : Color.rgb(70, 74, 82), 24));
+              }
+
+              // ---------------------------------------------------------------- browser window
+
+              private void showBrowser() {
+                  if (activity == null || shown) return;
+                  try {
+                      if (root == null) buildBrowser();
+                      fitWindow();
+                      windows.addView(root, rootParams);
+                      shown = true;
+                      web.onResume();
+                  } catch (Throwable error) {
+                      Log.e(TAG, "cannot open browser", error);
+                      Toast.makeText(activity, "MiniBrowser could not open: " + error.getMessage(),
+                              Toast.LENGTH_LONG).show();
+                      closeBrowser();
+                  }
+                  paintBubble();
+              }
+
+              /** OFF / shrink: removes the window but keeps the page loaded. */
+              private void hideBrowser() {
+                  if (root != null && shown) {
+                      releaseFocus();
+                      web.onPause();
+                      removeWindow(root);
+                  }
+                  shown = false;
+                  paintBubble();
+              }
+
+              /** Close: removes the window and frees the WebView's memory. */
+              private void closeBrowser() {
+                  hideBrowser();
+                  if (web != null) {
+                      ViewGroup parent = (ViewGroup) web.getParent();
+                      if (parent != null) parent.removeView(web);
+                      web.destroy();
+                  }
+                  web = null;
+                  root = null;
+                  address = null;
+                  progress = null;
+                  bigButton = null;
+                  big = false;
+              }
+
+              private void buildBrowser() {
+                  root = new BrowserRoot(activity);
+                  // The frame takes initial focus, so the address bar does not open the keyboard by itself.
+                  root.setFocusableInTouchMode(true);
+                  root.setBackground(box(Color.rgb(30, 32, 38), 8));
+                  root.setPadding(dp(2), dp(2), dp(2), dp(2));
+
+                  LinearLayout column = new LinearLayout(activity);
+                  column.setOrientation(LinearLayout.VERTICAL);
+                  root.addView(column, new FrameLayout.LayoutParams(-1, -1));
+
+                  LinearLayout bar = new LinearLayout(activity);
+                  bar.setOrientation(LinearLayout.HORIZONTAL);
+                  column.addView(bar, new LinearLayout.LayoutParams(-1, dp(36)));
+
+                  TextView move = button(bar, "≡");
+                  TextView back = button(bar, "‹");
+                  TextView reload = button(bar, "↻");
+
+                  address = new EditText(activity);
+                  address.setSingleLine(true);
+                  address.setSelectAllOnFocus(true);
+                  address.setTextSize(13);
+                  address.setTextColor(Color.WHITE);
+                  address.setHintTextColor(Color.GRAY);
+                  address.setHint("Search or type a website");
+                  address.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+                  address.setImeOptions(EditorInfo.IME_ACTION_GO);
+                  address.setBackground(box(Color.rgb(54, 58, 68), 6));
+                  address.setPadding(dp(8), 0, dp(8), 0);
+                  bar.addView(address, new LinearLayout.LayoutParams(0, -1, 1f));
+
+                  TextView shrink = button(bar, "–");
+                  bigButton = button(bar, "□");
+                  TextView close = button(bar, "×");
+
+                  progress = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+                  progress.setMax(100);
+                  column.addView(progress, new LinearLayout.LayoutParams(-1, dp(3)));
+
+                  web = createWebView();
+                  column.addView(web, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+                  TextView resize = label("◢", 18);
+                  resize.setBackground(box(Color.argb(190, 30, 32, 38), 6));
+                  root.addView(resize, new FrameLayout.LayoutParams(dp(34), dp(34), Gravity.BOTTOM | Gravity.RIGHT));
+
+                  back.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (web != null && web.canGoBack()) web.goBack();
+                      }
+                  });
+                  reload.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          if (web != null) web.reload();
+                      }
+                  });
+                  shrink.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          hideBrowser();
+                      }
+                  });
+                  bigButton.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          toggleBig();
+                      }
+                  });
+                  close.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          // Posted: do not destroy the window while it is still dispatching this click.
+                          MAIN.post(new Runnable() {
+                              @Override public void run() {
+                                  closeBrowser();
+                              }
+                          });
+                      }
+                  });
+                  address.setOnEditorActionListener(new TextView.OnEditorActionListener() {
+                      @Override public boolean onEditorAction(TextView v, int actionId, KeyEvent event) {
+                          if (web == null) return false;
+                          if (event != null && event.getAction() != KeyEvent.ACTION_DOWN) return true;
+                          web.loadUrl(Urls.normalize(address.getText().toString()));
+                          releaseFocus();
+                          return true;
+                      }
+                  });
+                  address.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View v) {
+                          MAIN.postDelayed(new Runnable() {
+                              @Override public void run() {
+                                  if (shown && address != null) keyboard().showSoftInput(address, 0);
+                              }
+                          }, 150L);
+                      }
+                  });
+                  move.setOnTouchListener(new DragListener(false));
+                  resize.setOnTouchListener(new DragListener(true));
+
+                  rootParams = windowParams(0, 0, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                          | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+                          | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED);
+                  rootParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING;
+                  SharedPreferences prefs = prefs();
+                  rootParams.width = prefs.getInt("width", dp(380));
+                  rootParams.height = prefs.getInt("height", dp(240));
+                  rootParams.x = prefs.getInt("x", (screenWidth() - rootParams.width) / 2);
+                  rootParams.y = prefs.getInt("y", dp(16));
+                  web.loadUrl(Urls.HOME);
+              }
+
+              private WebView createWebView() {
+                  WebView view = new WebView(activity);
+                  WebSettings settings = view.getSettings();
+                  settings.setJavaScriptEnabled(true);
+                  settings.setDomStorageEnabled(true);
+                  settings.setUseWideViewPort(true);
+                  settings.setLoadWithOverviewMode(true);
+                  settings.setSupportZoom(true);
+                  settings.setBuiltInZoomControls(true);
+                  settings.setDisplayZoomControls(false);
+                  // Pages must not read the launcher's private files.
+                  settings.setAllowFileAccess(false);
+                  settings.setAllowContentAccess(false);
+                  CookieManager.getInstance().setAcceptCookie(true);
+                  view.setWebViewClient(new WebViewClient() {
+                      @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {
+                          return !Urls.isWeb(url); // block intent://, market:// and similar
+                      }
+
+                      @Override public void onPageStarted(WebView v, String url, Bitmap icon) {
+                          if (address != null && !address.hasFocus()) address.setText(url);
+                      }
+
+                      // API 26+. Without this a killed renderer (low RAM) crashes the whole game.
+                      public boolean onRenderProcessGone(WebView v, RenderProcessGoneDetail detail) {
+                          MAIN.post(new Runnable() {
+                              @Override public void run() {
+                                  closeBrowser();
+                                  if (activity != null) {
+                                      Toast.makeText(activity, "Browser closed: Android needed the memory",
+                                              Toast.LENGTH_LONG).show();
+                                  }
+                              }
+                          });
+                          return true;
+                      }
+                  });
+                  view.setWebChromeClient(new WebChromeClient() {
+                      @Override public void onProgressChanged(WebView v, int percent) {
+                          if (progress == null) return;
+                          progress.setProgress(percent);
+                          progress.setVisibility(percent >= 100 ? View.INVISIBLE : View.VISIBLE);
+                      }
+                  });
+                  return view;
+              }
+
+              /** Applies the size limits so the window and its toolbar always stay fully on screen. */
+              private void fitWindow() {
+                  rootParams.width = Geometry.fitSize(
+                          rootParams.width, dp(300), screenWidth(), Geometry.MAX_WIDTH_PERCENT);
+                  rootParams.height = Geometry.fitSize(
+                          rootParams.height, dp(180), screenHeight(), Geometry.MAX_HEIGHT_PERCENT);
+                  rootParams.x = Geometry.fitPosition(rootParams.x, rootParams.width, screenWidth());
+                  rootParams.y = Geometry.fitPosition(rootParams.y, rootParams.height, screenHeight());
+              }
+
+              private void toggleBig() {
+                  if (!shown) return;
+                  if (big) {
+                      rootParams.x = normalX;
+                      rootParams.y = normalY;
+                      rootParams.width = normalWidth;
+                      rootParams.height = normalHeight;
+                  } else {
+                      normalX = rootParams.x;
+                      normalY = rootParams.y;
+                      normalWidth = rootParams.width;
+                      normalHeight = rootParams.height;
+                      rootParams.width = screenWidth();
+                      rootParams.height = screenHeight();
+                      rootParams.x = (screenWidth() * (100 - Geometry.MAX_WIDTH_PERCENT) / 100) / 2;
+                      rootParams.y = (screenHeight() * (100 - Geometry.MAX_HEIGHT_PERCENT) / 100) / 2;
+                  }
+                  big = !big;
+                  bigButton.setText(big ? "▣" : "□");
+                  fitWindow();
+                  windows.updateViewLayout(root, rootParams);
+              }
+
+              /** Drags the window by the grip, or resizes it by the corner. */
+              private final class DragListener implements View.OnTouchListener {
+                  private final boolean resizing;
+                  private float downX, downY;
+                  private int startX, startY, startWidth, startHeight;
+
+                  DragListener(boolean resizing) {
+                      this.resizing = resizing;
+                  }
+
+                  @Override public boolean onTouch(View view, MotionEvent event) {
+                      if (!shown) return true;
+                      switch (event.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              downX = event.getRawX();
+                              downY = event.getRawY();
+                              startX = rootParams.x;
+                              startY = rootParams.y;
+                              startWidth = rootParams.width;
+                              startHeight = rootParams.height;
+                              return true;
+                          case MotionEvent.ACTION_MOVE:
+                              int dx = (int) (event.getRawX() - downX);
+                              int dy = (int) (event.getRawY() - downY);
+                              if (resizing) {
+                                  rootParams.width = startWidth + dx;
+                                  rootParams.height = startHeight + dy;
+                                  big = false;
+                                  bigButton.setText("□");
+                              } else {
+                                  rootParams.x = startX + dx;
+                                  rootParams.y = startY + dy;
+                              }
+                              fitWindow();
+                              windows.updateViewLayout(root, rootParams);
+                              return true;
+                          case MotionEvent.ACTION_UP:
+                              if (!big) {
+                                  prefs().edit().putInt("x", rootParams.x).putInt("y", rootParams.y)
+                                          .putInt("width", rootParams.width)
+                                          .putInt("height", rootParams.height).apply();
+                              }
+                              return true;
+                          default:
+                              return true;
+                      }
+                  }
+              }
+
+              /**
+               * The window only takes keyboard focus while you are using it: a touch inside takes focus
+               * (so text boxes work), a touch outside gives it back to the game.
+               */
+              private final class BrowserRoot extends FrameLayout {
+                  BrowserRoot(Context context) {
+                      super(context);
+                  }
+
+                  @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                      if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
+                          releaseFocus();
+                          return false;
+                      }
+                      if (event.getActionMasked() == MotionEvent.ACTION_DOWN) takeFocus();
+                      return super.dispatchTouchEvent(event);
+                  }
+
+                  @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                      if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+                          if (event.getAction() == KeyEvent.ACTION_UP) {
+                              if (web != null && web.canGoBack()) web.goBack();
+                              else releaseFocus();
+                          }
+                          return true;
+                      }
+                      return super.dispatchKeyEvent(event);
+                  }
+              }
+
+              private void takeFocus() {
+                  if (!shown || (rootParams.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0) return;
+                  rootParams.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                  // Keep the game's full-screen look while this window has focus.
+                  root.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                          | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                          | View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                  windows.updateViewLayout(root, rootParams);
+              }
+
+              private void releaseFocus() {
+                  if (root == null || rootParams == null) return;
+                  if ((rootParams.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0) return;
+                  keyboard().hideSoftInputFromWindow(root.getWindowToken(), 0);
+                  if (address != null) address.clearFocus();
+                  rootParams.flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                  if (shown) windows.updateViewLayout(root, rootParams);
+              }
+
+              // ---------------------------------------------------------------- helpers
+
+              // TYPE_APPLICATION, not a panel type: Android rejects popups (text cursor handles,
+              // copy/paste menu) opened from a sub-window, which would crash on tapping a text box.
+              private WindowManager.LayoutParams windowParams(int width, int height, int extraFlags) {
+                  WindowManager.LayoutParams params = new WindowManager.LayoutParams(width, height,
+                          WindowManager.LayoutParams.TYPE_APPLICATION,
+                          WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                                  | extraFlags,
+                          PixelFormat.TRANSLUCENT);
+                  params.gravity = Gravity.TOP | Gravity.LEFT;
+                  return params;
+              }
+
+              private void removeWindow(View view) {
+                  try {
+                      windows.removeViewImmediate(view);
+                  } catch (Throwable error) {
+                      Log.w(TAG, "window already removed", error);
+                  }
+              }
+
+              private TextView label(String text, int sizeSp) {
+                  TextView view = new TextView(activity);
+                  view.setText(text);
+                  view.setTextSize(sizeSp);
+                  view.setTextColor(Color.WHITE);
+                  view.setGravity(Gravity.CENTER);
+                  return view;
+              }
+
+              private TextView button(LinearLayout bar, String text) {
+                  TextView view = label(text, 19);
+                  view.setClickable(true);
+                  bar.addView(view, new LinearLayout.LayoutParams(dp(34), -1));
+                  return view;
+              }
+
+              private GradientDrawable box(int color, int radiusDp) {
+                  GradientDrawable drawable = new GradientDrawable();
+                  drawable.setColor(color);
+                  drawable.setCornerRadius(dp(radiusDp));
+                  return drawable;
+              }
+
+              private InputMethodManager keyboard() {
+                  return (InputMethodManager) app.getSystemService(Context.INPUT_METHOD_SERVICE);
+              }
+
+              private SharedPreferences prefs() {
+                  return app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              private int screenWidth() {
+                  return activity.getWindow().getDecorView().getWidth();
+              }
+
+              private int screenHeight() {
+                  return activity.getWindow().getDecorView().getHeight();
+              }
+
+              private int dp(int value) {
+                  return (int) (value * density + 0.5f);
+              }
+          }
+          MOD_EOF
+          cat > 'test/CoreTest.java' <<'MOD_EOF'
+          package org.levi.minibrowser;
+
+          public final class CoreTest {
+              private static int checks;
+
+              private static void same(Object expected, Object actual) {
+                  checks++;
+                  if (!expected.equals(actual)) throw new AssertionError("expected " + expected + " got " + actual);
+              }
+
+              public static void main(String[] args) {
+                  // 1600x720 landscape: window can never exceed 92% x 90%, never drop below the minimum
+                  same(1472, Geometry.fitSize(5000, 600, 1600, Geometry.MAX_WIDTH_PERCENT));
+                  same(648, Geometry.fitSize(5000, 360, 720, Geometry.MAX_HEIGHT_PERCENT));
+                  same(600, Geometry.fitSize(1, 600, 1600, Geometry.MAX_WIDTH_PERCENT));
+                  same(900, Geometry.fitSize(900, 600, 1600, Geometry.MAX_WIDTH_PERCENT));
+                  same(460, Geometry.fitSize(900, 600, 500, Geometry.MAX_WIDTH_PERCENT)); // tiny screen
+                  // never off screen
+                  same(0, Geometry.fitPosition(-50, 600, 1600));
+                  same(1000, Geometry.fitPosition(9999, 600, 1600));
+                  same(0, Geometry.fitPosition(10, 2000, 1600));
+
+                  same(Urls.HOME, Urls.normalize("   "));
+                  same(Urls.HOME, Urls.normalize(null));
+                  same("https://youtube.com", Urls.normalize("youtube.com"));
+                  same("https://en.wikipedia.org/wiki/A_b", Urls.normalize("en.wikipedia.org/wiki/A_b"));
+                  same("http://example.com", Urls.normalize("http://example.com"));
+                  same("https://192.168.1.1:8080", Urls.normalize("192.168.1.1:8080"));
+                  same("https://www.google.com/search?q=how+to+craft", Urls.normalize("how to craft"));
+                  same("https://www.google.com/search?q=minecraft", Urls.normalize("minecraft"));
+                  same("https://www.google.com/search?q=3.14", Urls.normalize("3.14"));
+                  same("https://www.google.com/search?q=javascript%3Aalert%281%29", Urls.normalize("javascript:alert(1)"));
+                  same(false, Urls.isWeb("intent://scan"));
+                  same(false, Urls.isWeb("file:///data/x"));
+                  same(true, Urls.isWeb("HTTPS://X.COM"));
+                  System.out.println("PASS: " + checks + " core checks");
+              }
+          }
+          MOD_EOF
+
+      - name: Unit test size limits and address parsing
+        run: |
+          set -euo pipefail
+          mkdir -p build/test
+          javac -d build/test java/org/levi/minibrowser/Geometry.java \
+            java/org/levi/minibrowser/Urls.java test/CoreTest.java
+          java -cp build/test org.levi.minibrowser.CoreTest
+
+      - name: Install Android SDK 35 and NDK
+        run: |
+          set -eu
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358" > /dev/null
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+
+      - name: Compile Java to DEX
+        run: |
+          set -euo pipefail
+          JAR="$ANDROID_HOME/platforms/android-35/android.jar"
+          mkdir -p build/classes build/dex
+          javac -source 8 -target 8 -Xlint:-options -cp "$JAR" -d build/classes java/org/levi/minibrowser/*.java
+          find build/classes -name '*.class' -print0 | xargs -0 \
+            "$ANDROID_HOME/build-tools/35.0.0/d8" --min-api 29 --lib "$JAR" --output build/dex
+          python3 tools/embed_dex.py build/dex/classes.dex build/dex_blob.h
+
+      - name: Compile native loader (armeabi-v7a)
+        run: |
+          set -euo pipefail
+          BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/armv7a-linux-androideabi29-clang" -std=c11 -Wall -Wextra -Werror -O2 -fPIC -shared \
+            -fvisibility=hidden -Ibuild native/mini_browser.c -o build/libminibrowser.so \
+            -llog -Wl,--no-undefined -Wl,-z,max-page-size=16384
+          "$BIN/llvm-strip" --strip-unneeded build/libminibrowser.so
+
+      - name: Verify the library and package it
+        run: |
+          set -euo pipefail
+          BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$BIN/llvm-readelf" -h build/libminibrowser.so | tee build/header.txt
+          grep -q 'ELF32' build/header.txt
+          grep -Eq 'Machine: +ARM$' build/header.txt
+          "$BIN/llvm-readelf" --dyn-syms build/libminibrowser.so > build/symbols.txt
+          for name in PLMod_Load PLMod_Enable PLMod_Disable PLMod_Unload; do
+            grep -Eq "GLOBAL +DEFAULT +[0-9]+ $name\$" build/symbols.txt || { echo "missing export $name"; exit 1; }
+          done
+          mkdir -p dist
+          zip -9 -j dist/MiniBrowser-1.0.0-armv7.levipack manifest.json build/libminibrowser.so
+          unzip -l dist/MiniBrowser-1.0.0-armv7.levipack
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiniBrowser-armv7
+          path: dist/MiniBrowser-1.0.0-armv7.levipack
+          if-no-files-found: error
