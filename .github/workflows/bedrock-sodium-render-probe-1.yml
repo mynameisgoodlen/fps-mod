@@ -1,0 +1,632 @@
+name: Build Bedrock Sodium Render Probe 1 (ARMv7)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/bedrock-sodium-render-probe-1.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    name: Build build-locked ARMv7 .levipack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+
+      - name: Checkout LeviLauncher ARMv7 SDK source
+        uses: actions/checkout@v4
+        with:
+          repository: mynameisgoodlen/LeviDroid-Modder
+          ref: dev
+          path: launcher-sdk
+          submodules: false
+
+      - name: Initialize the Preloader submodule
+        shell: bash
+        run: |
+          set -euo pipefail
+          git -C launcher-sdk submodule update --init --depth 1 app/src/main/cpp/preloader
+          PRELOADER_ROOT="$GITHUB_WORKSPACE/launcher-sdk/app/src/main/cpp/preloader"
+          test -f "$PRELOADER_ROOT/CMakeLists.txt"
+          test -f "$PRELOADER_ROOT/include/pl/Mod.hpp"
+          test -f "$PRELOADER_ROOT/include/pl/memory/Hook.hpp"
+          test -f "$PRELOADER_ROOT/include/pl/memory/Vtable.hpp"
+          echo "PRELOADER_ROOT=$PRELOADER_ROOT" >> "$GITHUB_ENV"
+          echo "Pinned SDK source: $(git -C "$PRELOADER_ROOT" rev-parse HEAD)"
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zip unzip binutils
+
+      - name: Install Android NDK r28c
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r28c
+          link-to-sdk: true
+
+      - name: Generate the complete mod from this single workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src
+          cat > CMakeLists.txt <<'CMAKE_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(bedrock_sodium_probe LANGUAGES CXX)
+
+          if(NOT ANDROID)
+              message(FATAL_ERROR "Bedrock Sodium Probe must be built with the Android NDK.")
+          endif()
+          if(NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+              message(FATAL_ERROR "This workflow targets armeabi-v7a only.")
+          endif()
+          if(NOT DEFINED PRELOADER_ROOT OR NOT EXISTS "${PRELOADER_ROOT}/CMakeLists.txt")
+              message(FATAL_ERROR "PRELOADER_ROOT must point to the checked-out ARMv7 Preloader source.")
+          endif()
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          add_subdirectory("${PRELOADER_ROOT}" "${CMAKE_BINARY_DIR}/preloader")
+          find_package(Threads REQUIRED)
+          find_library(LOG_LIB log REQUIRED)
+          find_library(EGL_LIB EGL REQUIRED)
+          find_library(GLES2_LIB GLESv2 REQUIRED)
+
+          add_library(bedrock_sodium_probe SHARED src/main.cpp)
+          target_include_directories(bedrock_sodium_probe PRIVATE "${PRELOADER_ROOT}/include")
+          target_compile_options(bedrock_sodium_probe PRIVATE
+              -O2 -Wall -Wextra -Wpedantic
+              -fvisibility=hidden -fvisibility-inlines-hidden
+          )
+          target_link_options(bedrock_sodium_probe PRIVATE -Wl,-z,max-page-size=16384)
+          target_link_libraries(bedrock_sodium_probe PRIVATE
+              preloader ${LOG_LIB} ${EGL_LIB} ${GLES2_LIB} Threads::Threads ${CMAKE_DL_LIBS}
+          )
+          set_target_properties(bedrock_sodium_probe PROPERTIES
+              OUTPUT_NAME bedrock_sodium_probe
+              CXX_VISIBILITY_PRESET hidden
+              VISIBILITY_INLINES_HIDDEN YES
+          )
+
+          set(MOD_ID "bedrock_sodium_probe")
+          set(MOD_VERSION "0.1.0")
+          set(MOD_DIR "${CMAKE_BINARY_DIR}/package/${MOD_ID}")
+          set(PACK_FILE "${CMAKE_BINARY_DIR}/${MOD_ID}-${MOD_VERSION}-armeabi-v7a.levipack")
+          configure_file("${CMAKE_CURRENT_SOURCE_DIR}/manifest.json.in"
+                         "${CMAKE_BINARY_DIR}/manifest.json" @ONLY)
+
+          add_custom_target(levi_package
+              COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/package"
+              COMMAND "${CMAKE_COMMAND}" -E make_directory "${MOD_DIR}"
+              COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:bedrock_sodium_probe>" "${MOD_DIR}/libbedrock_sodium_probe.so"
+              COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/manifest.json" "${MOD_DIR}/manifest.json"
+              COMMAND "${CMAKE_COMMAND}" -E chdir "${CMAKE_BINARY_DIR}/package" "${CMAKE_COMMAND}" -E tar cf "${PACK_FILE}" --format=zip "${MOD_ID}"
+              DEPENDS bedrock_sodium_probe
+              COMMENT "Packaging build-locked ARMv7 renderer probe as .levipack"
+              VERBATIM
+          )
+          CMAKE_EOF
+          cat > manifest.json.in <<'MANIFEST_EOF'
+          {
+            "type": "preload-native",
+            "name": "Bedrock Sodium Render Probe",
+            "author": "Bedrock Sodium",
+            "version": "@MOD_VERSION@",
+            "entry": "libbedrock_sodium_probe.so",
+            "minecraft_versions": ["1.26.62.*"]
+          }
+          MANIFEST_EOF
+          cat > src/main.cpp <<'CPP_EOF'
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+
+          #include <array>
+          #include <atomic>
+          #include <chrono>
+          #include <cstdint>
+          #include <cstdio>
+          #include <cstring>
+          #include <dlfcn.h>
+          #include <elf.h>
+          #include <mutex>
+          #include <string_view>
+          #include <thread>
+          #include <time.h>
+          #include <utility>
+          #include <vector>
+
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Hook.hpp>
+          #include <pl/memory/Vtable.hpp>
+
+          #ifndef NT_GNU_BUILD_ID
+          #define NT_GNU_BUILD_ID 3
+          #endif
+
+          namespace bedrock_sodium_probe {
+          namespace {
+
+          constexpr char kTag[] = "BedrockSodiumProbe";
+          constexpr std::string_view kLibraryName = "libminecraftpe.so";
+          constexpr std::string_view kCameraRtti = "19LevelRendererCamera";
+          constexpr std::size_t kCameraRenderSlot = 24;
+          constexpr std::array<std::uint8_t, 20> kExpectedBuildId{{
+              0x4b, 0x8f, 0x87, 0x1f, 0x12, 0xf3, 0xd3, 0x76, 0x28, 0xc6,
+              0xa6, 0xa4, 0x51, 0xc4, 0x01, 0x24, 0x96, 0xbc, 0x2b, 0x1e
+          }};
+          constexpr std::array<std::uint8_t, 16> kRenderPrologue{{
+              0xf0, 0xb5, 0x03, 0xaf, 0x2d, 0xe9, 0x00, 0x0f,
+              0x81, 0xb0, 0x2d, 0xed, 0x0c, 0x8b, 0xad, 0xf5
+          }};
+
+          using CameraRenderFn = void (*)(void*, void*, const void*, void*);
+          using EglSwapBuffersFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
+          using GlDrawElementsFn = void (GL_APIENTRY *)(GLenum, GLsizei, GLenum, const void*);
+          using GlDrawArraysFn = void (GL_APIENTRY *)(GLenum, GLint, GLsizei);
+          using GlFinishFn = void (GL_APIENTRY *)();
+          using GlReadPixelsFn = void (GL_APIENTRY *)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void*);
+
+          std::atomic<bool> gStopWorker{false};
+          std::atomic<bool> gWorkerActive{false};
+          std::atomic<bool> gInstalled{false};
+          std::atomic<std::uint64_t> gFrames{0};
+          std::atomic<std::uint64_t> gRenderCalls{0};
+          std::atomic<std::uint64_t> gRenderCpuNs{0};
+          std::atomic<std::uint64_t> gRenderWallNs{0};
+          std::atomic<std::uint64_t> gRenderWorstNs{0};
+          std::atomic<std::uint64_t> gDrawElements{0};
+          std::atomic<std::uint64_t> gDrawArrays{0};
+          std::atomic<std::uint64_t> gFinishCalls{0};
+          std::atomic<std::uint64_t> gReadPixelsCalls{0};
+          std::atomic<std::uint64_t> gSwapWaitNs{0};
+
+          void* gEglLibrary{};
+          void* gGlesLibrary{};
+          pl::memory::FuncPtr gOriginalRender{};
+          pl::memory::FuncPtr gOriginalSwapBuffers{};
+          pl::memory::FuncPtr gOriginalDrawElements{};
+          pl::memory::FuncPtr gOriginalDrawArrays{};
+          pl::memory::FuncPtr gOriginalFinish{};
+          pl::memory::FuncPtr gOriginalReadPixels{};
+
+          pl::memory::HookHandle gRenderHook;
+          pl::memory::HookHandle gSwapBuffersHook;
+          pl::memory::HookHandle gDrawElementsHook;
+          pl::memory::HookHandle gDrawArraysHook;
+          pl::memory::HookHandle gFinishHook;
+          pl::memory::HookHandle gReadPixelsHook;
+
+          std::mutex gReportMutex;
+          std::chrono::steady_clock::time_point gReportStart = std::chrono::steady_clock::now();
+
+          std::uint64_t ns(const timespec& value) {
+              return static_cast<std::uint64_t>(value.tv_sec) * 1000000000ull +
+                     static_cast<std::uint64_t>(value.tv_nsec);
+          }
+
+          void atomicMax(std::atomic<std::uint64_t>& target, std::uint64_t value) {
+              std::uint64_t old = target.load(std::memory_order_relaxed);
+              while (old < value &&
+                     !target.compare_exchange_weak(old, value, std::memory_order_relaxed)) {
+              }
+          }
+
+          bool readBuildId(const char* path) {
+              if (!path || !*path) return false;
+              std::FILE* file = std::fopen(path, "rb");
+              if (!file) return false;
+
+              Elf32_Ehdr header{};
+              const bool headerRead = std::fread(&header, 1, sizeof(header), file) == sizeof(header);
+              if (!headerRead || std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
+                  header.e_ident[EI_CLASS] != ELFCLASS32 ||
+                  header.e_ident[EI_DATA] != ELFDATA2LSB ||
+                  header.e_phentsize != sizeof(Elf32_Phdr)) {
+                  std::fclose(file);
+                  return false;
+              }
+
+              bool matched = false;
+              for (std::uint16_t i = 0; i < header.e_phnum && !matched; ++i) {
+                  const auto phOffset = static_cast<long>(header.e_phoff +
+                      static_cast<Elf32_Off>(i) * header.e_phentsize);
+                  if (std::fseek(file, phOffset, SEEK_SET) != 0) break;
+                  Elf32_Phdr ph{};
+                  if (std::fread(&ph, 1, sizeof(ph), file) != sizeof(ph)) break;
+                  if (ph.p_type != PT_NOTE || ph.p_filesz == 0 || ph.p_filesz > 1024u * 1024u) continue;
+
+                  std::vector<std::uint8_t> notes(ph.p_filesz);
+                  if (std::fseek(file, static_cast<long>(ph.p_offset), SEEK_SET) != 0 ||
+                      std::fread(notes.data(), 1, notes.size(), file) != notes.size()) continue;
+
+                  std::size_t offset = 0;
+                  while (offset + sizeof(Elf32_Nhdr) <= notes.size()) {
+                      Elf32_Nhdr note{};
+                      std::memcpy(&note, notes.data() + offset, sizeof(note));
+                      offset += sizeof(note);
+                      const std::size_t nameSize = (note.n_namesz + 3u) & ~std::size_t{3u};
+                      const std::size_t descSize = (note.n_descsz + 3u) & ~std::size_t{3u};
+                      if (nameSize + descSize > notes.size() - offset) break;
+                      const auto* name = notes.data() + offset;
+                      const auto* desc = name + nameSize;
+                      if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz >= 3 &&
+                          std::memcmp(name, "GNU", 3) == 0 &&
+                          note.n_descsz == kExpectedBuildId.size() &&
+                          std::memcmp(desc, kExpectedBuildId.data(), kExpectedBuildId.size()) == 0) {
+                          matched = true;
+                          break;
+                      }
+                      offset += nameSize + descSize;
+                  }
+              }
+              std::fclose(file);
+              return matched;
+          }
+
+          bool targetBelongsToExpectedGame(std::uintptr_t target) {
+              Dl_info info{};
+              const void* code = reinterpret_cast<const void*>(target & ~std::uintptr_t{1});
+              if (!dladdr(code, &info) || !info.dli_fname) return false;
+              const std::string_view path(info.dli_fname);
+              return path.find(kLibraryName) != std::string_view::npos && readBuildId(info.dli_fname);
+          }
+
+          void GL_APIENTRY drawElementsDetour(GLenum mode, GLsizei count, GLenum type,
+                                              const void* indices) {
+              gDrawElements.fetch_add(1, std::memory_order_relaxed);
+              auto original = reinterpret_cast<GlDrawElementsFn>(gOriginalDrawElements);
+              if (original) original(mode, count, type, indices);
+          }
+
+          void GL_APIENTRY drawArraysDetour(GLenum mode, GLint first, GLsizei count) {
+              gDrawArrays.fetch_add(1, std::memory_order_relaxed);
+              auto original = reinterpret_cast<GlDrawArraysFn>(gOriginalDrawArrays);
+              if (original) original(mode, first, count);
+          }
+
+          void GL_APIENTRY finishDetour() {
+              gFinishCalls.fetch_add(1, std::memory_order_relaxed);
+              auto original = reinterpret_cast<GlFinishFn>(gOriginalFinish);
+              if (original) original();
+          }
+
+          void GL_APIENTRY readPixelsDetour(GLint x, GLint y, GLsizei width, GLsizei height,
+                                            GLenum format, GLenum type, void* pixels) {
+              gReadPixelsCalls.fetch_add(1, std::memory_order_relaxed);
+              auto original = reinterpret_cast<GlReadPixelsFn>(gOriginalReadPixels);
+              if (original) original(x, y, width, height, format, type, pixels);
+          }
+
+          void cameraRenderDetour(void* self, void* actorContext,
+                                  const void* viewRenderObject, void* clientInstance) {
+              auto original = reinterpret_cast<CameraRenderFn>(gOriginalRender);
+              if (!original) return;
+
+              timespec wallStart{}, cpuStart{}, wallEnd{}, cpuEnd{};
+              clock_gettime(CLOCK_MONOTONIC, &wallStart);
+              clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuStart);
+              original(self, actorContext, viewRenderObject, clientInstance);
+              clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpuEnd);
+              clock_gettime(CLOCK_MONOTONIC, &wallEnd);
+
+              const std::uint64_t wallElapsed = ns(wallEnd) - ns(wallStart);
+              const std::uint64_t cpuElapsed = ns(cpuEnd) - ns(cpuStart);
+              gRenderCalls.fetch_add(1, std::memory_order_relaxed);
+              gRenderWallNs.fetch_add(wallElapsed, std::memory_order_relaxed);
+              gRenderCpuNs.fetch_add(cpuElapsed, std::memory_order_relaxed);
+              atomicMax(gRenderWorstNs, wallElapsed);
+          }
+
+          void reportWindow() {
+              std::lock_guard<std::mutex> lock(gReportMutex);
+              const auto now = std::chrono::steady_clock::now();
+              const auto elapsed = now - gReportStart;
+              const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+              if (elapsedNs < 5000000000ll) return;
+
+              const std::uint64_t frames = gFrames.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t renderCalls = gRenderCalls.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t renderCpu = gRenderCpuNs.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t renderWall = gRenderWallNs.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t renderWorst = gRenderWorstNs.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t draws = gDrawElements.exchange(0, std::memory_order_relaxed) +
+                                          gDrawArrays.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t finishes = gFinishCalls.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t readPixels = gReadPixelsCalls.exchange(0, std::memory_order_relaxed);
+              const std::uint64_t swapWait = gSwapWaitNs.exchange(0, std::memory_order_relaxed);
+              const double seconds = static_cast<double>(elapsedNs) / 1.0e9;
+              const double fps = seconds > 0.0 ? static_cast<double>(frames) / seconds : 0.0;
+              const double frameMs = frames ? static_cast<double>(elapsedNs) / 1.0e6 / frames : 0.0;
+              const double cpuPerRenderMs = renderCalls ? static_cast<double>(renderCpu) / 1.0e6 / renderCalls : 0.0;
+              const double wallPerRenderMs = renderCalls ? static_cast<double>(renderWall) / 1.0e6 / renderCalls : 0.0;
+              const double drawsPerFrame = frames ? static_cast<double>(draws) / frames : 0.0;
+              const double swapMs = frames ? static_cast<double>(swapWait) / 1.0e6 / frames : 0.0;
+
+              __android_log_print(ANDROID_LOG_INFO, kTag,
+                  "5s: fps=%.1f frame=%.2fms cameraCalls/frame=%.2f cameraCPU=%.2fms/call cameraWall=%.2fms/call cameraWorst=%.2fms draws/frame=%.1f glFinish/frame=%.3f glReadPixels/frame=%.3f eglSwap=%.2fms/frame",
+                  fps, frameMs, frames ? static_cast<double>(renderCalls) / frames : 0.0,
+                  cpuPerRenderMs, wallPerRenderMs, static_cast<double>(renderWorst) / 1.0e6,
+                  drawsPerFrame, frames ? static_cast<double>(finishes) / frames : 0.0,
+                  frames ? static_cast<double>(readPixels) / frames : 0.0, swapMs);
+              gReportStart = now;
+          }
+
+          EGLBoolean EGLAPIENTRY swapBuffersDetour(EGLDisplay display, EGLSurface surface) {
+              auto original = reinterpret_cast<EglSwapBuffersFn>(gOriginalSwapBuffers);
+              if (!original) return EGL_FALSE;
+              const auto start = std::chrono::steady_clock::now();
+              const EGLBoolean result = original(display, surface);
+              const auto end = std::chrono::steady_clock::now();
+              const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
+              gSwapWaitNs.fetch_add(static_cast<std::uint64_t>(elapsed), std::memory_order_relaxed);
+              gFrames.fetch_add(1, std::memory_order_relaxed);
+              reportWindow();
+              return result;
+          }
+
+          enum class InstallResult { Retry, Installed, Rejected };
+
+          } // namespace
+
+          class BedrockSodiumProbe {
+          public:
+              static BedrockSodiumProbe& instance() {
+                  static BedrockSodiumProbe mod;
+                  return mod;
+              }
+
+              BedrockSodiumProbe() : mSelf(*ll::mod::NativeMod::current()) {}
+              BedrockSodiumProbe(const BedrockSodiumProbe&) = delete;
+              BedrockSodiumProbe& operator=(const BedrockSodiumProbe&) = delete;
+
+              bool load() {
+                  mSelf.getLogger().info("Bedrock Sodium Probe loaded. Build-locked to ARMv7 Build ID 4b8f871f12f3d37628c6a6a451c4012496bc2b1e.");
+                  return true;
+              }
+
+              bool enable() {
+                  if (gInstalled.load(std::memory_order_acquire)) return true;
+                  stopWorker();
+                  gStopWorker.store(false, std::memory_order_relaxed);
+                  try {
+                      mWorker = std::thread([this] { installWorker(); });
+                  } catch (...) {
+                      mSelf.getLogger().error("Could not start renderer hook worker.");
+                      return false;
+                  }
+                  return true;
+              }
+
+              bool disable() {
+                  stopWorker();
+                  removeHooks();
+                  return true;
+              }
+
+              bool unload() {
+                  disable();
+                  closeLibraries();
+                  return true;
+              }
+
+          private:
+              ll::mod::NativeMod& mSelf;
+              std::thread mWorker;
+
+              void installWorker() {
+                  gWorkerActive.store(true, std::memory_order_release);
+                  for (int attempt = 0; attempt < 240 && !gStopWorker.load(std::memory_order_relaxed); ++attempt) {
+                      const InstallResult result = tryInstall();
+                      if (result == InstallResult::Installed || result == InstallResult::Rejected) break;
+                      std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                  }
+                  if (!gInstalled.load(std::memory_order_acquire) && !gStopWorker.load(std::memory_order_relaxed)) {
+                      mSelf.getLogger().error("Renderer hook not installed. Check that the running libminecraftpe.so matches the uploaded Build ID.");
+                  }
+                  gWorkerActive.store(false, std::memory_order_release);
+              }
+
+              InstallResult tryInstall() {
+                  const std::uintptr_t target = pl::memory::resolveVtableFunction(
+                      kCameraRtti, kCameraRenderSlot, kLibraryName);
+                  if (!target) return InstallResult::Retry;
+
+                  if (!targetBelongsToExpectedGame(target)) {
+                      mSelf.getLogger().error("Loaded libminecraftpe.so Build ID mismatch; refusing to patch this game binary.");
+                      return InstallResult::Rejected;
+                  }
+
+                  const auto* code = reinterpret_cast<const std::uint8_t*>(target & ~std::uintptr_t{1});
+                  if ((target & 1u) == 0u ||
+                      std::memcmp(code, kRenderPrologue.data(), kRenderPrologue.size()) != 0) {
+                      mSelf.getLogger().error("LevelRendererCamera vtable slot 24 prologue mismatch; refusing to hook.");
+                      return InstallResult::Rejected;
+                  }
+
+                  gRenderHook = pl::memory::HookHandle(
+                      reinterpret_cast<pl::memory::FuncPtr>(target),
+                      reinterpret_cast<pl::memory::FuncPtr>(&cameraRenderDetour),
+                      &gOriginalRender, pl::memory::HookPriority::High);
+                  if (!gRenderHook.installed() || !gOriginalRender) {
+                      mSelf.getLogger().warn("Preloader could not hook LevelRendererCamera::render; will retry.");
+                      return InstallResult::Retry;
+                  }
+
+                  if (!gEglLibrary) gEglLibrary = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+                  if (!gGlesLibrary) gGlesLibrary = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+                  if (gEglLibrary) {
+                      void* symbol = dlsym(gEglLibrary, "eglSwapBuffers");
+                      if (symbol) {
+                          gSwapBuffersHook = pl::memory::HookHandle(
+                              symbol, reinterpret_cast<pl::memory::FuncPtr>(&swapBuffersDetour),
+                              &gOriginalSwapBuffers, pl::memory::HookPriority::High);
+                      }
+                  }
+                  if (gGlesLibrary) {
+                      void* elements = dlsym(gGlesLibrary, "glDrawElements");
+                      if (elements) {
+                          gDrawElementsHook = pl::memory::HookHandle(
+                              elements, reinterpret_cast<pl::memory::FuncPtr>(&drawElementsDetour),
+                              &gOriginalDrawElements, pl::memory::HookPriority::High);
+                      }
+                      void* arrays = dlsym(gGlesLibrary, "glDrawArrays");
+                      if (arrays) {
+                          gDrawArraysHook = pl::memory::HookHandle(
+                              arrays, reinterpret_cast<pl::memory::FuncPtr>(&drawArraysDetour),
+                              &gOriginalDrawArrays, pl::memory::HookPriority::High);
+                      }
+                      void* finish = dlsym(gGlesLibrary, "glFinish");
+                      if (finish) {
+                          gFinishHook = pl::memory::HookHandle(
+                              finish, reinterpret_cast<pl::memory::FuncPtr>(&finishDetour),
+                              &gOriginalFinish, pl::memory::HookPriority::High);
+                      }
+                      void* readPixels = dlsym(gGlesLibrary, "glReadPixels");
+                      if (readPixels) {
+                          gReadPixelsHook = pl::memory::HookHandle(
+                              readPixels, reinterpret_cast<pl::memory::FuncPtr>(&readPixelsDetour),
+                              &gOriginalReadPixels, pl::memory::HookPriority::High);
+                      }
+                  }
+
+                  gInstalled.store(true, std::memory_order_release);
+                  mSelf.getLogger().info(
+                      "Installed verified render probe: LevelRendererCamera::render slot 24, EGL swap={}, drawElements={}, drawArrays={}",
+                      gSwapBuffersHook.installed(), gDrawElementsHook.installed(), gDrawArraysHook.installed());
+                  mSelf.getLogger().info("Stats are logged every 5 seconds under tag BedrockSodiumProbe.");
+                  return InstallResult::Installed;
+              }
+
+              void stopWorker() {
+                  gStopWorker.store(true, std::memory_order_relaxed);
+                  if (mWorker.joinable()) mWorker.join();
+                  gWorkerActive.store(false, std::memory_order_release);
+              }
+
+              void removeHooks() {
+                  gInstalled.store(false, std::memory_order_release);
+                  gReadPixelsHook.reset();
+                  gFinishHook.reset();
+                  gDrawArraysHook.reset();
+                  gDrawElementsHook.reset();
+                  gSwapBuffersHook.reset();
+                  gRenderHook.reset();
+                  gOriginalReadPixels = nullptr;
+                  gOriginalFinish = nullptr;
+                  gOriginalDrawArrays = nullptr;
+                  gOriginalDrawElements = nullptr;
+                  gOriginalSwapBuffers = nullptr;
+                  gOriginalRender = nullptr;
+              }
+
+              void closeLibraries() {
+                  if (gGlesLibrary) {
+                      dlclose(gGlesLibrary);
+                      gGlesLibrary = nullptr;
+                  }
+                  if (gEglLibrary) {
+                      dlclose(gEglLibrary);
+                      gEglLibrary = nullptr;
+                  }
+              }
+          };
+
+          } // namespace bedrock_sodium_probe
+
+          PL_REGISTER_MOD(bedrock_sodium_probe::BedrockSodiumProbe,
+                          bedrock_sodium_probe::BedrockSodiumProbe::instance());
+          CPP_EOF
+          echo "Generated build-locked Bedrock Sodium render instrumentation source."
+
+      - name: Configure Android ARMv7
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$PRELOADER_ROOT"
+          NDK_ROOT="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
+          test -d "$NDK_ROOT"
+          cmake -S . -B build-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DPRELOADER_ROOT="$PRELOADER_ROOT" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile and package the .levipack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build-armv7 --target levi_package --parallel 2
+          test -s build-armv7/bedrock_sodium_probe-0.1.0-armeabi-v7a.levipack
+
+      - name: Verify package, ARM ELF and registration
+        shell: bash
+        run: |
+          set -euo pipefail
+          SO="$(find build-armv7 -type f -name 'libbedrock_sodium_probe.so' -print -quit)"
+          PACK='build-armv7/bedrock_sodium_probe-0.1.0-armeabi-v7a.levipack'
+          test -s "$SO"
+          test -s "$PACK"
+          readelf -h "$SO" > "$RUNNER_TEMP/elf-header.txt"
+          grep -q 'Class:.*ELF32' "$RUNNER_TEMP/elf-header.txt"
+          grep -q 'Machine:.*ARM' "$RUNNER_TEMP/elf-header.txt"
+          readelf -d "$SO" > "$RUNNER_TEMP/elf-dynamic.txt"
+          grep -q 'libpreloader.so' "$RUNNER_TEMP/elf-dynamic.txt"
+          readelf -Ws "$SO" > "$RUNNER_TEMP/elf-symbols.txt"
+          grep -q 'PLGetModRegistration' "$RUNNER_TEMP/elf-symbols.txt"
+          unzip -t "$PACK"
+          VERIFY="$RUNNER_TEMP/levipack-verify"
+          rm -rf "$VERIFY" && mkdir -p "$VERIFY"
+          unzip -q "$PACK" -d "$VERIFY"
+          test -s "$VERIFY/bedrock_sodium_probe/manifest.json"
+          test -s "$VERIFY/bedrock_sodium_probe/libbedrock_sodium_probe.so"
+          python3 - "$VERIFY/bedrock_sodium_probe/manifest.json" <<'PY'
+          import json, pathlib, sys
+          m = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          assert m["type"] == "preload-native"
+          assert m["entry"] == "libbedrock_sodium_probe.so"
+          assert m["minecraft_versions"] == ["1.26.62.*"]
+          print("LeviPack manifest checks passed.")
+          PY
+          if find "$VERIFY" -type f -name '*.apk' | grep -q .; then
+            echo "Unexpected APK in mod-only artifact." >&2
+            exit 1
+          fi
+          echo "Verified ARMv7-only mod package; no launcher APK was built."
+
+      - name: Publish build information
+        shell: bash
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'SUMMARY'
+          ## Bedrock Sodium Render Probe 1
+
+          - ABI: `armeabi-v7a`
+          - Target game Build ID: `4b8f871f12f3d37628c6a6a451c4012496bc2b1e`
+          - Hook: `LevelRendererCamera::render`, primary vtable slot `24`
+          - Entry: `0x071964A0` (Thumb pointer `0x071964A1`)
+          - Guard: 20-byte GNU Build ID plus exact 16-byte function prologue
+          - Measurements: renderer CPU/wall time, draw calls/frame, `glFinish`/`glReadPixels` frequency, EGL swap time, FPS/frame time
+          - Output: ARMv7 `.levipack` only; no launcher APK
+
+          This is a build-locked profiler, not an FPS boost claim. Use its 5-second log lines to identify whether the measured bottleneck is CPU-side camera rendering, draw-call volume, or EGL/GPU-compositor wait before implementing a renderer replacement.
+          SUMMARY
+
+      - name: Upload ARMv7 LeviPack
+        uses: actions/upload-artifact@v4
+        with:
+          name: bedrock-sodium-render-probe-armv7
+          path: build-armv7/bedrock_sodium_probe-0.1.0-armeabi-v7a.levipack
+          if-no-files-found: error
+          retention-days: 30
