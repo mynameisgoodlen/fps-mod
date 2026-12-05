@@ -1,0 +1,657 @@
+name: PowerVR Safe Render Optimizer 1
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-armv7:
+    name: Build ARMv7 LeviLauncher mod
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager "platforms;android-29" "ndk;28.2.13676358"
+          sudo apt-get update
+          sudo apt-get install -y ninja-build unzip
+          test -d "$ANDROID_HOME/ndk/28.2.13676358"
+
+      - name: Generate the complete native mod source from this workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p src
+
+          cat > CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(powervr_safe_gl_optimizer LANGUAGES CXX)
+
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_EXTENSIONS OFF)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          if(NOT ANDROID OR NOT CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+              message(FATAL_ERROR "This workflow builds only the ARMv7 Android mod.")
+          endif()
+
+          include(FetchContent)
+          FetchContent_Declare(
+              preloader
+              GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+              GIT_TAG 0.2.2
+              GIT_SHALLOW TRUE
+          )
+          FetchContent_MakeAvailable(preloader)
+
+          add_library(powervr_safe_gl SHARED src/main.cpp)
+          target_include_directories(powervr_safe_gl PRIVATE "${preloader_SOURCE_DIR}/include")
+          target_compile_options(powervr_safe_gl PRIVATE
+              -O3
+              -fvisibility=hidden
+              -fvisibility-inlines-hidden
+              -ffunction-sections
+              -fdata-sections
+          )
+          target_link_options(powervr_safe_gl PRIVATE
+              -Wl,--gc-sections
+              -Wl,-z,max-page-size=16384
+          )
+
+          find_library(ANDROID_LOG_LIB log REQUIRED)
+          find_library(EGL_LIB EGL REQUIRED)
+          find_library(GLESV2_LIB GLESv2 REQUIRED)
+          find_library(DL_LIB dl REQUIRED)
+
+          target_link_libraries(powervr_safe_gl PRIVATE
+              preloader
+              ${ANDROID_LOG_LIB}
+              ${EGL_LIB}
+              ${GLESV2_LIB}
+              ${DL_LIB}
+          )
+
+          set(MOD_ID "powervr_safe_gl")
+          set(MOD_VERSION "0.1.0")
+          set(MOD_DIR "${CMAKE_BINARY_DIR}/package/${MOD_ID}")
+          set(LEVIPACK "${CMAKE_BINARY_DIR}/${MOD_ID}-${MOD_VERSION}-armeabi-v7a.levipack")
+
+          configure_file(
+              "${CMAKE_CURRENT_SOURCE_DIR}/manifest.json.in"
+              "${CMAKE_BINARY_DIR}/manifest.json"
+              @ONLY
+          )
+
+          add_custom_command(
+              OUTPUT "${LEVIPACK}"
+              COMMAND "${CMAKE_COMMAND}" -E rm -rf "${CMAKE_BINARY_DIR}/package"
+              COMMAND "${CMAKE_COMMAND}" -E make_directory "${MOD_DIR}"
+              COMMAND "${CMAKE_COMMAND}" -E copy
+                      "$<TARGET_FILE:powervr_safe_gl>"
+                      "${MOD_DIR}/libpowervr_safe_gl.so"
+              COMMAND "${CMAKE_COMMAND}" -E copy
+                      "${CMAKE_BINARY_DIR}/manifest.json"
+                      "${MOD_DIR}/manifest.json"
+              COMMAND "${CMAKE_COMMAND}" -E copy
+                      "${CMAKE_CURRENT_SOURCE_DIR}/optimization-notes.txt"
+                      "${MOD_DIR}/optimization-notes.txt"
+              COMMAND "${CMAKE_COMMAND}" -E chdir
+                      "${CMAKE_BINARY_DIR}/package"
+                      "${CMAKE_COMMAND}" -E tar cf "${LEVIPACK}" --format=zip "${MOD_ID}"
+              DEPENDS powervr_safe_gl
+              COMMENT "Packaging the ARMv7 LeviLauncher .levipack"
+              VERBATIM
+          )
+
+          add_custom_target(levi_package DEPENDS "${LEVIPACK}")
+          EOF
+
+          cat > manifest.json.in <<'EOF'
+          {
+            "type": "preload-native",
+            "name": "PowerVR Safe Render Optimizer",
+            "author": "OpenAI",
+            "version": "@MOD_VERSION@",
+            "entry": "libpowervr_safe_gl.so",
+            "minecraft_versions": ["1.26.*"]
+          }
+          EOF
+
+          cat > optimization-notes.txt <<'EOF'
+          PowerVR Safe Render Optimizer 0.1.0 - ARMv7
+
+          IMPLEMENTED
+          - Redundant glBindTexture filtering, tracked per active texture unit and EGL context.
+          - Redundant glBindBuffer filtering, tracked per buffer target and EGL context.
+          - Redundant glUseProgram filtering.
+          - Redundant glActiveTexture filtering.
+          - Correctness invalidation when EGL switches contexts.
+          - Texture and buffer binding cache invalidation on object deletion.
+          - Counters for skipped state calls, draw calls, glFinish and glReadPixels.
+          - GPU vendor, renderer and OpenGL ES version logging.
+
+          HARDWARE HSR
+          PowerVR TBDR hardware performs hidden-surface removal as part of its normal
+          rendering pipeline. This mod does not pretend to enable a nonexistent user
+          switch, and it does not rewrite shaders or disable alpha/discard behavior.
+
+          NOT IMPLEMENTED
+          Per-material geometry batching is not implemented. It requires Minecraft's
+          internal chunk mesh/material submission data and version-specific engine
+          hooks. OpenGL draw-call interception alone cannot safely merge meshes,
+          transforms, uniforms or transparency ordering.
+
+          SAFETY
+          glFinish and glReadPixels are measured, never removed or suppressed.
+          This is an experimental optimization, not a guaranteed 60 FPS patch.
+          EOF
+
+          cat > src/main.cpp <<'EOF'
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <dlfcn.h>
+
+          #include <array>
+          #include <atomic>
+          #include <cstdint>
+          #include <cstring>
+          #include <string>
+          #include <utility>
+          #include <vector>
+
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          namespace powervr_safe_gl {
+          namespace {
+
+          using EglMakeCurrentFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+          using GlActiveTextureFn = void (*)(GLenum);
+          using GlBindTextureFn = void (*)(GLenum, GLuint);
+          using GlBindBufferFn = void (*)(GLenum, GLuint);
+          using GlUseProgramFn = void (*)(GLuint);
+          using GlDeleteTexturesFn = void (*)(GLsizei, const GLuint *);
+          using GlDeleteBuffersFn = void (*)(GLsizei, const GLuint *);
+          using GlDeleteProgramFn = void (*)(GLuint);
+          using GlDrawElementsFn = void (*)(GLenum, GLsizei, GLenum, const void *);
+          using GlDrawArraysFn = void (*)(GLenum, GLint, GLsizei);
+          using GlFinishFn = void (*)();
+          using GlReadPixelsFn = void (*)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+
+          struct ThreadGlState {
+              EGLContext context = EGL_NO_CONTEXT;
+              bool contextKnown = false;
+              GLenum activeTexture = GL_TEXTURE0;
+              bool activeTextureKnown = false;
+              bool programKnown = false;
+              GLuint program = 0;
+              struct TextureBinding {
+                  GLuint value = 0;
+                  bool known = false;
+              };
+              std::array<std::array<TextureBinding, 2>, 32> textures{};
+              GLuint arrayBuffer = 0;
+              bool arrayBufferKnown = false;
+              std::uint64_t textureDeletionEpoch = 0;
+              std::uint64_t bufferDeletionEpoch = 0;
+              std::uint64_t programDeletionEpoch = 0;
+          };
+
+          thread_local ThreadGlState gThreadState;
+          std::vector<std::pair<void *, void *>> gInstalledHooks;
+          void *gEglLibrary = nullptr;
+          void *gGlesLibrary = nullptr;
+          PFNGLGETINTEGERVPROC gGetIntegerv = nullptr;
+          EglMakeCurrentFn gOriginalEglMakeCurrent = nullptr;
+          GlActiveTextureFn gOriginalActiveTexture = nullptr;
+          GlBindTextureFn gOriginalBindTexture = nullptr;
+          GlBindBufferFn gOriginalBindBuffer = nullptr;
+          GlUseProgramFn gOriginalUseProgram = nullptr;
+          GlDeleteTexturesFn gOriginalDeleteTextures = nullptr;
+          GlDeleteBuffersFn gOriginalDeleteBuffers = nullptr;
+          GlDeleteProgramFn gOriginalDeleteProgram = nullptr;
+          GlDrawElementsFn gOriginalDrawElements = nullptr;
+          GlDrawArraysFn gOriginalDrawArrays = nullptr;
+          GlFinishFn gOriginalFinish = nullptr;
+          GlReadPixelsFn gOriginalReadPixels = nullptr;
+
+          std::atomic<std::uint64_t> gSkippedActiveTexture{0};
+          std::atomic<std::uint64_t> gSkippedTextureBinds{0};
+          std::atomic<std::uint64_t> gSkippedBufferBinds{0};
+          std::atomic<std::uint64_t> gSkippedProgramBinds{0};
+          std::atomic<std::uint64_t> gDrawElementsCalls{0};
+          std::atomic<std::uint64_t> gDrawArraysCalls{0};
+          std::atomic<std::uint64_t> gFinishCalls{0};
+          std::atomic<std::uint64_t> gReadPixelsCalls{0};
+          std::atomic<bool> gGpuInfoLogged{false};
+          std::atomic<std::uint64_t> gTextureDeletionEpoch{0};
+          std::atomic<std::uint64_t> gBufferDeletionEpoch{0};
+          std::atomic<std::uint64_t> gProgramDeletionEpoch{0};
+          bool gEglHookInstalled = false;
+          bool gTextureDeleteHookInstalled = false;
+          bool gBufferDeleteHookInstalled = false;
+          bool gProgramDeleteHookInstalled = false;
+          bool gCacheActiveTexture = false;
+          bool gCacheTextureBinds = false;
+          bool gCacheBufferBinds = false;
+          bool gCacheProgramBinds = false;
+
+          int textureTargetIndex(GLenum target) {
+              if (target == GL_TEXTURE_2D) return 0;
+              if (target == GL_TEXTURE_CUBE_MAP) return 1;
+              return -1;
+          }
+
+          int activeTextureIndex() {
+              if (!gThreadState.activeTextureKnown || gThreadState.activeTexture < GL_TEXTURE0) {
+                  return -1;
+              }
+              const auto index = gThreadState.activeTexture - GL_TEXTURE0;
+              return index < 32U ? static_cast<int>(index) : -1;
+          }
+
+          void clearTextureBindings() {
+              for (auto &unit : gThreadState.textures) {
+                  for (auto &binding : unit) binding.known = false;
+              }
+          }
+
+          void resetThreadStateForContext(EGLContext context) {
+              if (gThreadState.contextKnown && gThreadState.context == context) {
+                  return;
+              }
+              gThreadState = ThreadGlState{};
+              gThreadState.context = context;
+              gThreadState.contextKnown = true;
+              gThreadState.textureDeletionEpoch = gTextureDeletionEpoch.load(std::memory_order_relaxed);
+              gThreadState.bufferDeletionEpoch = gBufferDeletionEpoch.load(std::memory_order_relaxed);
+              gThreadState.programDeletionEpoch = gProgramDeletionEpoch.load(std::memory_order_relaxed);
+              if (context != EGL_NO_CONTEXT && gGetIntegerv != nullptr) {
+                  GLint active = static_cast<GLint>(GL_TEXTURE0);
+                  gGetIntegerv(GL_ACTIVE_TEXTURE, &active);
+                  if (active >= static_cast<GLint>(GL_TEXTURE0)) {
+                      gThreadState.activeTexture = static_cast<GLenum>(active);
+                      gThreadState.activeTextureKnown = true;
+                  }
+              }
+          }
+
+          void ensureContextKnown() {
+              if (!gThreadState.contextKnown || !gEglHookInstalled) {
+                  resetThreadStateForContext(eglGetCurrentContext());
+              }
+              const auto textureEpoch = gTextureDeletionEpoch.load(std::memory_order_relaxed);
+              const auto bufferEpoch = gBufferDeletionEpoch.load(std::memory_order_relaxed);
+              const auto programEpoch = gProgramDeletionEpoch.load(std::memory_order_relaxed);
+              if (gThreadState.textureDeletionEpoch != textureEpoch) {
+                  clearTextureBindings();
+                  gThreadState.textureDeletionEpoch = textureEpoch;
+              }
+              if (gThreadState.bufferDeletionEpoch != bufferEpoch) {
+                  gThreadState.arrayBufferKnown = false;
+                  gThreadState.bufferDeletionEpoch = bufferEpoch;
+              }
+              if (gThreadState.programDeletionEpoch != programEpoch) {
+                  gThreadState.programKnown = false;
+                  gThreadState.programDeletionEpoch = programEpoch;
+              }
+          }
+
+          void logGpuInformationOnce() {
+              bool expected = false;
+              if (!gGpuInfoLogged.compare_exchange_strong(expected, true)) {
+                  return;
+              }
+              const auto *vendor = glGetString(GL_VENDOR);
+              const auto *renderer = glGetString(GL_RENDERER);
+              const auto *version = glGetString(GL_VERSION);
+              const char *vendorText = vendor ? reinterpret_cast<const char *>(vendor) : "unknown";
+              const char *rendererText = renderer ? reinterpret_cast<const char *>(renderer) : "unknown";
+              const char *versionText = version ? reinterpret_cast<const char *>(version) : "unknown";
+              __android_log_print(ANDROID_LOG_INFO, "PowerVRSafeGL", "GL vendor: %s", vendorText);
+              __android_log_print(ANDROID_LOG_INFO, "PowerVRSafeGL", "GL renderer: %s", rendererText);
+              __android_log_print(ANDROID_LOG_INFO, "PowerVRSafeGL", "GL version: %s", versionText);
+              if (std::strstr(vendorText, "Imagination") != nullptr ||
+                  std::strstr(rendererText, "PowerVR") != nullptr ||
+                  std::strstr(rendererText, "Rogue") != nullptr) {
+                  __android_log_print(ANDROID_LOG_INFO, "PowerVRSafeGL",
+                      "PowerVR hardware HSR is part of the TBDR pipeline; no mod toggle is required.");
+              }
+          }
+
+          template <typename Function>
+          bool installHook(void *library, const char *symbol, Function detour, Function &original) {
+              if (library == nullptr) {
+                  return false;
+              }
+              void *target = dlsym(library, symbol);
+              if (target == nullptr) {
+                  return false;
+              }
+              void *originalAddress = nullptr;
+              const int result = pl::memory::hook(
+                  target,
+                  reinterpret_cast<void *>(detour),
+                  &originalAddress,
+                  pl::memory::HookPriority::High);
+              if (result != 0 || originalAddress == nullptr) {
+                  return false;
+              }
+              original = reinterpret_cast<Function>(originalAddress);
+              gInstalledHooks.emplace_back(target, reinterpret_cast<void *>(detour));
+              return true;
+          }
+
+          EGLBoolean hookedEglMakeCurrent(EGLDisplay display, EGLSurface draw,
+                                          EGLSurface read, EGLContext context) {
+              if (gOriginalEglMakeCurrent == nullptr) {
+                  return EGL_FALSE;
+              }
+              const EGLBoolean result = gOriginalEglMakeCurrent(display, draw, read, context);
+              if (result == EGL_TRUE) {
+                  resetThreadStateForContext(context);
+                  if (context != EGL_NO_CONTEXT) {
+                      logGpuInformationOnce();
+                  }
+              }
+              return result;
+          }
+
+          void hookedGlActiveTexture(GLenum texture) {
+              ensureContextKnown();
+              if (gOriginalActiveTexture == nullptr) return;
+              if (gCacheActiveTexture && gThreadState.activeTextureKnown && gThreadState.activeTexture == texture) {
+                  gSkippedActiveTexture.fetch_add(1, std::memory_order_relaxed);
+                  return;
+              }
+              gOriginalActiveTexture(texture);
+              gThreadState.activeTexture = texture;
+              gThreadState.activeTextureKnown = true;
+          }
+
+          void hookedGlBindTexture(GLenum target, GLuint texture) {
+              ensureContextKnown();
+              if (gOriginalBindTexture == nullptr) return;
+              const int unit = activeTextureIndex();
+              const int targetIndex = textureTargetIndex(target);
+              if (gCacheTextureBinds && unit >= 0 && targetIndex >= 0) {
+                  auto &binding = gThreadState.textures[static_cast<std::size_t>(unit)][static_cast<std::size_t>(targetIndex)];
+                  if (binding.known && binding.value == texture) {
+                      gSkippedTextureBinds.fetch_add(1, std::memory_order_relaxed);
+                      return;
+                  }
+                  gOriginalBindTexture(target, texture);
+                  binding.value = texture;
+                  binding.known = true;
+                  return;
+              }
+              gOriginalBindTexture(target, texture);
+          }
+
+          void hookedGlBindBuffer(GLenum target, GLuint buffer) {
+              ensureContextKnown();
+              if (gOriginalBindBuffer == nullptr) return;
+              if (!gCacheBufferBinds || target != GL_ARRAY_BUFFER) {
+                  gOriginalBindBuffer(target, buffer);
+                  return;
+              }
+              if (gThreadState.arrayBufferKnown && gThreadState.arrayBuffer == buffer) {
+                  gSkippedBufferBinds.fetch_add(1, std::memory_order_relaxed);
+                  return;
+              }
+              gOriginalBindBuffer(target, buffer);
+              gThreadState.arrayBuffer = buffer;
+              gThreadState.arrayBufferKnown = true;
+          }
+
+          void hookedGlUseProgram(GLuint program) {
+              ensureContextKnown();
+              if (gOriginalUseProgram == nullptr) return;
+              if (gCacheProgramBinds && gThreadState.programKnown && gThreadState.program == program) {
+                  gSkippedProgramBinds.fetch_add(1, std::memory_order_relaxed);
+                  return;
+              }
+              gOriginalUseProgram(program);
+              gThreadState.program = program;
+              gThreadState.programKnown = true;
+          }
+
+          void hookedGlDeleteTextures(GLsizei count, const GLuint *textures) {
+              if (gOriginalDeleteTextures == nullptr) return;
+              gOriginalDeleteTextures(count, textures);
+              ensureContextKnown();
+              gTextureDeletionEpoch.fetch_add(1, std::memory_order_relaxed);
+              clearTextureBindings();
+              gThreadState.textureDeletionEpoch = gTextureDeletionEpoch.load(std::memory_order_relaxed);
+              (void)textures;
+              (void)count;
+          }
+
+          void hookedGlDeleteBuffers(GLsizei count, const GLuint *buffers) {
+              if (gOriginalDeleteBuffers == nullptr) return;
+              gOriginalDeleteBuffers(count, buffers);
+              ensureContextKnown();
+              gBufferDeletionEpoch.fetch_add(1, std::memory_order_relaxed);
+              gThreadState.arrayBufferKnown = false;
+              gThreadState.bufferDeletionEpoch = gBufferDeletionEpoch.load(std::memory_order_relaxed);
+              (void)buffers;
+              (void)count;
+          }
+
+          void hookedGlDeleteProgram(GLuint program) {
+              if (gOriginalDeleteProgram == nullptr) return;
+              gOriginalDeleteProgram(program);
+              ensureContextKnown();
+              gProgramDeletionEpoch.fetch_add(1, std::memory_order_relaxed);
+              gThreadState.programKnown = false;
+              gThreadState.programDeletionEpoch = gProgramDeletionEpoch.load(std::memory_order_relaxed);
+              (void)program;
+          }
+
+          void hookedGlDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+              gDrawElementsCalls.fetch_add(1, std::memory_order_relaxed);
+              if (gOriginalDrawElements != nullptr) gOriginalDrawElements(mode, count, type, indices);
+          }
+
+          void hookedGlDrawArrays(GLenum mode, GLint first, GLsizei count) {
+              gDrawArraysCalls.fetch_add(1, std::memory_order_relaxed);
+              if (gOriginalDrawArrays != nullptr) gOriginalDrawArrays(mode, first, count);
+          }
+
+          void hookedGlFinish() {
+              gFinishCalls.fetch_add(1, std::memory_order_relaxed);
+              if (gOriginalFinish != nullptr) gOriginalFinish();
+          }
+
+          void hookedGlReadPixels(GLint x, GLint y, GLsizei width, GLsizei height,
+                                  GLenum format, GLenum type, void *pixels) {
+              gReadPixelsCalls.fetch_add(1, std::memory_order_relaxed);
+              if (gOriginalReadPixels != nullptr) {
+                  gOriginalReadPixels(x, y, width, height, format, type, pixels);
+              }
+          }
+
+          std::size_t installAllHooks(ll::mod::NativeMod &self) {
+              gEglLibrary = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+              gGlesLibrary = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
+              if (gEglLibrary == nullptr || gGlesLibrary == nullptr) {
+                  const char *error = dlerror();
+                  self.getLogger().error("Could not open libEGL.so or libGLESv2.so: {}", error ? error : "unknown");
+                  return 0;
+              }
+
+              gGetIntegerv = reinterpret_cast<PFNGLGETINTEGERVPROC>(dlsym(gGlesLibrary, "glGetIntegerv"));
+              resetThreadStateForContext(eglGetCurrentContext());
+
+              std::size_t installed = 0;
+              gEglHookInstalled = installHook(gEglLibrary, "eglMakeCurrent", &hookedEglMakeCurrent, gOriginalEglMakeCurrent);
+              if (gEglHookInstalled) ++installed;
+              if (installHook(gGlesLibrary, "glActiveTexture", &hookedGlActiveTexture, gOriginalActiveTexture)) ++installed;
+              if (installHook(gGlesLibrary, "glBindTexture", &hookedGlBindTexture, gOriginalBindTexture)) ++installed;
+              if (installHook(gGlesLibrary, "glBindBuffer", &hookedGlBindBuffer, gOriginalBindBuffer)) ++installed;
+              if (installHook(gGlesLibrary, "glUseProgram", &hookedGlUseProgram, gOriginalUseProgram)) ++installed;
+              gTextureDeleteHookInstalled = installHook(gGlesLibrary, "glDeleteTextures", &hookedGlDeleteTextures, gOriginalDeleteTextures);
+              if (gTextureDeleteHookInstalled) ++installed;
+              gBufferDeleteHookInstalled = installHook(gGlesLibrary, "glDeleteBuffers", &hookedGlDeleteBuffers, gOriginalDeleteBuffers);
+              if (gBufferDeleteHookInstalled) ++installed;
+              gProgramDeleteHookInstalled = installHook(gGlesLibrary, "glDeleteProgram", &hookedGlDeleteProgram, gOriginalDeleteProgram);
+              if (gProgramDeleteHookInstalled) ++installed;
+              if (installHook(gGlesLibrary, "glDrawElements", &hookedGlDrawElements, gOriginalDrawElements)) ++installed;
+              if (installHook(gGlesLibrary, "glDrawArrays", &hookedGlDrawArrays, gOriginalDrawArrays)) ++installed;
+              if (installHook(gGlesLibrary, "glFinish", &hookedGlFinish, gOriginalFinish)) ++installed;
+              if (installHook(gGlesLibrary, "glReadPixels", &hookedGlReadPixels, gOriginalReadPixels)) ++installed;
+              gCacheActiveTexture = gEglHookInstalled;
+              gCacheTextureBinds = gEglHookInstalled && gTextureDeleteHookInstalled;
+              gCacheBufferBinds = gEglHookInstalled && gBufferDeleteHookInstalled;
+              gCacheProgramBinds = gEglHookInstalled && gProgramDeleteHookInstalled;
+              return installed;
+          }
+
+          void removeAllHooks() {
+              for (auto it = gInstalledHooks.rbegin(); it != gInstalledHooks.rend(); ++it) {
+                  pl::memory::unhook(it->first, it->second);
+              }
+              gInstalledHooks.clear();
+          }
+
+          } // namespace
+
+          class SafeGlMod {
+          public:
+              static SafeGlMod &instance() {
+                  static SafeGlMod mod;
+                  return mod;
+              }
+
+              SafeGlMod() : mSelf(*ll::mod::NativeMod::current()) {}
+
+              bool load() {
+                  mSelf.getLogger().info("PowerVR Safe Render Optimizer loaded (ARMv7).");
+                  return true;
+              }
+
+              bool enable() {
+                  const auto installed = installAllHooks(mSelf);
+                  mSelf.getLogger().info("Installed {} native graphics hooks.", installed);
+                  mSelf.getLogger().info("Redundant GL state filtering is active where hooks installed.");
+                  mSelf.getLogger().info("HSR remains hardware-managed; geometry batching is not claimed or patched.");
+                  if (installed == 0) {
+                      mSelf.getLogger().warn("No graphics hooks installed; the mod is running in diagnostic-only mode.");
+                  }
+                  return true;
+              }
+
+              bool disable() {
+                  removeAllHooks();
+                  mSelf.getLogger().info(
+                      "Skipped state calls: activeTexture={}, texture={}, buffer={}, program={}",
+                      gSkippedActiveTexture.load(), gSkippedTextureBinds.load(),
+                      gSkippedBufferBinds.load(), gSkippedProgramBinds.load());
+                  mSelf.getLogger().info(
+                      "Observed calls (not suppressed): drawElements={}, drawArrays={}, glFinish={}, glReadPixels={}",
+                      gDrawElementsCalls.load(), gDrawArraysCalls.load(),
+                      gFinishCalls.load(), gReadPixelsCalls.load());
+                  return true;
+              }
+
+              bool unload() {
+                  if (gEglLibrary != nullptr) {
+                      dlclose(gEglLibrary);
+                      gEglLibrary = nullptr;
+                  }
+                  if (gGlesLibrary != nullptr) {
+                      dlclose(gGlesLibrary);
+                      gGlesLibrary = nullptr;
+                  }
+                  return true;
+              }
+
+          private:
+              ll::mod::NativeMod &mSelf;
+          };
+
+          } // namespace powervr_safe_gl
+
+          PL_REGISTER_MOD(powervr_safe_gl::SafeGlMod, powervr_safe_gl::SafeGlMod::instance());
+          EOF
+
+      - name: Configure ARMv7 native build
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          cmake -S . -B build-armv7 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_shared \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build the ARMv7 LeviLauncher package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build-armv7 --target levi_package --parallel 2
+          test -f build-armv7/powervr_safe_gl-0.1.0-armeabi-v7a.levipack
+
+      - name: Verify package, manifest, and 32-bit ARM ELF
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACK="build-armv7/powervr_safe_gl-0.1.0-armeabi-v7a.levipack"
+          VERIFY_DIR="$RUNNER_TEMP/powervr-safe-gl-verify"
+          NDK_BIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          unzip -t "$PACK"
+          unzip -q "$PACK" -d "$VERIFY_DIR"
+
+          MOD_DIR="$VERIFY_DIR/powervr_safe_gl"
+          test -f "$MOD_DIR/manifest.json"
+          test -f "$MOD_DIR/libpowervr_safe_gl.so"
+          test -f "$MOD_DIR/optimization-notes.txt"
+          test "$(find "$MOD_DIR" -maxdepth 1 -type f | wc -l)" -eq 3
+
+          python3 - "$MOD_DIR/manifest.json" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          assert manifest["type"] == "preload-native", manifest
+          assert manifest["entry"] == "libpowervr_safe_gl.so", manifest
+          assert manifest["minecraft_versions"] == ["1.26.*"], manifest
+          print("Manifest JSON and mod entry checks passed.")
+          PY
+
+          "$NDK_BIN/llvm-readelf" -h "$MOD_DIR/libpowervr_safe_gl.so" | tee "$RUNNER_TEMP/powervr-elf-header.txt"
+          grep -q 'Class:.*ELF32' "$RUNNER_TEMP/powervr-elf-header.txt"
+          grep -q 'Machine:.*ARM' "$RUNNER_TEMP/powervr-elf-header.txt"
+          echo "ARMv7 ELF verification passed."
+          if find "$VERIFY_DIR" -type f -name '*.apk' | grep -q .; then
+            echo "Unexpected APK found; this workflow must produce a mod package only." >&2
+            exit 1
+          fi
+
+      - name: Upload the .levipack artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: powervr-safe-render-optimizer-armv7
+          path: build-armv7/powervr_safe_gl-0.1.0-armeabi-v7a.levipack
+          if-no-files-found: error
+          compression-level: 0
